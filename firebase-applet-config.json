@@ -7,5 +7,6 @@
   "messagingSenderId": "798695222288",
   "measurementId": "",
   "oAuthClientId": "798695222288-dqo05rcg3nj7e5qrkv9s7mp49q8p6lmc.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "recaptchaSiteKey": "",
+  "firestoreDatabaseId": "ai-studio-monitordecalidad-f61a0394-00e8-4e13-9f6c-a3c99e298479"
 }
