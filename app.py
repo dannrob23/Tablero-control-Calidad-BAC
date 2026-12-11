@@ -185,6 +185,17 @@ def aplicar_estilos_corporativos() -> None:
             section[data-testid="stSidebar"] .stMarkdown h3 {
                 color: #f8fafc !important;
             }
+            section[data-testid="stSidebar"] button,
+            section[data-testid="stSidebar"] button p,
+            section[data-testid="stSidebar"] button span {
+                color: #0f172a !important;
+                font-weight: 600 !important;
+            }
+            section[data-testid="stSidebar"] button[kind="primary"],
+            section[data-testid="stSidebar"] button[kind="primary"] p,
+            section[data-testid="stSidebar"] button[kind="primary"] span {
+                color: #ffffff !important;
+            }
             /* Tarjetas KPI */
             div[data-testid="stMetric"] {
                 background-color: var(--surface);
