@@ -510,7 +510,11 @@ def _obtener_github_config() -> Tuple[Optional[str], str, str]:
             branch = str(gh_sec.get("branch") or branch)
     except Exception:
         pass
-    token_clean = str(token).strip() if token else None
+    token_clean = str(token).strip().strip('"').strip("'").strip() if token else None
+    if token_clean and (
+        token_clean.startswith("TU_TOKEN") or token_clean.startswith("PEGA_AQUI")
+    ):
+        token_clean = None
     return (token_clean or None), repo.strip(), branch.strip()
 
 
@@ -557,6 +561,10 @@ def _leer_csv_github(
     )
     if resp.status_code == 404:
         return [], None
+    if resp.status_code == 401:
+        raise RuntimeError(
+            "GITHUB_TOKEN inválido, revocado o con espacios en Streamlit Secrets (401). Verifica que pegaste tu token vigente completo, guarda en Settings → Secrets y haz Reboot app."
+        )
     resp.raise_for_status()
     payload = resp.json()
     contenido_b64 = payload.get("content", "")
