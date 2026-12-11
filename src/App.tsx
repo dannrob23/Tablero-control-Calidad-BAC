@@ -580,6 +580,8 @@ export default function App() {
               linkedSheet={linkedSheet}
               sheetBusy={sheetBusy}
               sheetNotice={sheetNotice}
+              tickets={tickets}
+              actionPlans={actionPlans}
               ticketsCount={tickets.length}
               plansCount={actionPlans.length}
               onConnectOrCreateSheet={handleConnectOrCreateSheet}

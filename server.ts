@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -439,6 +440,86 @@ ${reportText.slice(0, 30000)}`;
       const formatted = formatGeminiError(error, 'Error al procesar el informe operativo.');
       console.error('Error /api/audit/ingest-report:', error);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 3. Guardar/Sincronizar CSV en data/ del repositorio (y hacer commit a GitHub si GITHUB_TOKEN está configurado)
+  app.post('/api/github/sync', async (req, res) => {
+    try {
+      const { ticketsCsv, plansCsv, ticketsCount, plansCount } = req.body ?? {};
+      if (typeof ticketsCsv !== 'string' || typeof plansCsv !== 'string') {
+        res.status(400).json({ error: 'Se requieren los contenidos CSV de tickets y planes.' });
+        return;
+      }
+      const dataDir = path.resolve(__dirname, 'data');
+      await fs.mkdir(dataDir, { recursive: true });
+      await fs.writeFile(path.join(dataDir, 'auditoria_tickets.csv'), ticketsCsv, 'utf-8');
+      await fs.writeFile(path.join(dataDir, 'plan_accion.csv'), plansCsv, 'utf-8');
+
+      const token = (process.env.GITHUB_TOKEN || '').trim();
+      const repo = (process.env.GITHUB_REPO || 'dannrob23/Tablero-control-Calidad-BAC').trim();
+      const branch = (process.env.GITHUB_BRANCH || 'main').trim();
+
+      if (!token) {
+        res.json({
+          mode: 'local_repo_files',
+          message: `Archivos data/auditoria_tickets.csv (${Number(ticketsCount) || 0} reg.) y data/plan_accion.csv (${Number(plansCount) || 0} reg.) actualizados en el workspace local.`,
+        });
+        return;
+      }
+
+      const upsertGithubFile = async (relPath: string, content: string, message: string) => {
+        const apiUrl = `https://api.github.com/repos/${repo}/contents/${relPath}`;
+        const headers = {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'Content-Type': 'application/json',
+        };
+        const getRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(branch)}`, { headers });
+        let sha: string | undefined;
+        if (getRes.ok) {
+          const existing = (await getRes.json()) as { sha?: string };
+          sha = existing.sha;
+        } else if (getRes.status !== 404) {
+          throw new Error(`Error leyendo ${relPath} en GitHub (${getRes.status}).`);
+        }
+
+        const putRes = await fetch(apiUrl, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            message,
+            content: Buffer.from(content, 'utf-8').toString('base64'),
+            branch,
+            ...(sha ? { sha } : {}),
+          }),
+        });
+        if (!putRes.ok) {
+          const errTxt = await putRes.text();
+          throw new Error(`Error guardando ${relPath} en GitHub (${putRes.status}): ${errTxt.slice(0, 180)}`);
+        }
+      };
+
+      await upsertGithubFile(
+        'data/auditoria_tickets.csv',
+        ticketsCsv,
+        `chore(data): sincronizar ${Number(ticketsCount) || 0} auditoria(s) desde tablero web`
+      );
+      await upsertGithubFile(
+        'data/plan_accion.csv',
+        plansCsv,
+        `chore(data): sincronizar ${Number(plansCount) || 0} plan(es) desde tablero web`
+      );
+
+      res.json({
+        mode: 'github_remote',
+        message: `Sincronizado directamente en GitHub (${repo} · ${branch}).`,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Error sincronizando datos con GitHub.';
+      console.error('Error /api/github/sync:', error);
+      res.status(500).json({ error: msg });
     }
   });
 

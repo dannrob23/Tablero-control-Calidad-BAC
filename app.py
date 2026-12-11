@@ -10,6 +10,7 @@ Despliegue: GitHub + Streamlit Community Cloud
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import re
@@ -22,6 +23,7 @@ import gspread
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from docx import Document
 from docx.enum.section import WD_ORIENT
@@ -50,6 +52,11 @@ st.set_page_config(
 SPREADSHEET_NAME = "BD_Monitoreo_Calidad"
 WS_AUDITORIA = "Auditoria_Tickets"
 WS_PLAN_ACCION = "Plan_Accion"
+
+GITHUB_DEFAULT_REPO = "dannrob23/Tablero-control-Calidad-BAC"
+GITHUB_DEFAULT_BRANCH = "main"
+GITHUB_PATH_AUDITORIA = "data/auditoria_tickets.csv"
+GITHUB_PATH_PLAN = "data/plan_accion.csv"
 
 BASE_DIR = Path(__file__).resolve().parent
 COLSOF_LOGO_PATH = BASE_DIR / "public" / "assets" / "aistudio" / "COLSOF_LOGO_OFICIAL_ac311cd2.png"
@@ -487,127 +494,205 @@ def cargar_datos_sheets(_cache_key: str = "default") -> Tuple[pd.DataFrame, pd.D
     return _normalizar_dataframes(reg_aud, reg_plan)
 
 
+def _obtener_github_config() -> Tuple[Optional[str], str, str]:
+    """Obtiene token, repo y rama de GitHub desde st.secrets."""
+    token: Optional[str] = None
+    repo = GITHUB_DEFAULT_REPO
+    branch = GITHUB_DEFAULT_BRANCH
+    try:
+        token = st.secrets.get("GITHUB_TOKEN") or None
+        repo = str(st.secrets.get("GITHUB_REPO") or repo)
+        branch = str(st.secrets.get("GITHUB_BRANCH") or branch)
+        gh_sec = st.secrets.get("github")
+        if gh_sec and (isinstance(gh_sec, dict) or hasattr(gh_sec, "get")):
+            token = token or gh_sec.get("token")
+            repo = str(gh_sec.get("repo") or repo)
+            branch = str(gh_sec.get("branch") or branch)
+    except Exception:
+        pass
+    token_clean = str(token).strip() if token else None
+    return (token_clean or None), repo.strip(), branch.strip()
+
+
+def github_configurado() -> bool:
+    token, _, _ = _obtener_github_config()
+    return bool(token)
+
+
+def destino_activo_label() -> str:
+    if github_configurado():
+        return "GitHub"
+    if sheets_configurado():
+        return "Google Sheets"
+    return "sesión actual"
+
+
+def _github_headers(token: Optional[str] = None) -> Dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _leer_csv_local(path_rel: str, columnas: List[str]) -> List[Dict[str, Any]]:
+    ruta = BASE_DIR / path_rel
+    if not ruta.exists():
+        return []
+    df = pd.read_csv(ruta, dtype=str).fillna("")
+    return df.reindex(columns=columnas).fillna("").to_dict("records")
+
+
+def _leer_csv_github(
+    repo: str, branch: str, path_rel: str, token: Optional[str], columnas: List[str]
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    url = f"https://api.github.com/repos/{repo}/contents/{path_rel}"
+    resp = requests.get(
+        url,
+        headers=_github_headers(token),
+        params={"ref": branch},
+        timeout=15,
+    )
+    if resp.status_code == 404:
+        return [], None
+    resp.raise_for_status()
+    payload = resp.json()
+    contenido_b64 = payload.get("content", "")
+    texto_csv = base64.b64decode(contenido_b64).decode("utf-8") if contenido_b64 else ""
+    if not texto_csv.strip():
+        return [], payload.get("sha")
+    df = pd.read_csv(io.StringIO(texto_csv), dtype=str).fillna("")
+    registros = df.reindex(columns=columnas).fillna("").to_dict("records")
+    return registros, payload.get("sha")
+
+
+def _escribir_csv_github(
+    repo: str,
+    branch: str,
+    path_rel: str,
+    token: str,
+    registros: List[Dict[str, Any]],
+    columnas: List[str],
+    mensaje_commit: str,
+) -> None:
+    url = f"https://api.github.com/repos/{repo}/contents/{path_rel}"
+    resp_get = requests.get(
+        url,
+        headers=_github_headers(token),
+        params={"ref": branch},
+        timeout=15,
+    )
+    sha: Optional[str] = None
+    if resp_get.status_code == 200:
+        sha = resp_get.json().get("sha")
+    elif resp_get.status_code != 404:
+        resp_get.raise_for_status()
+
+    df_out = pd.DataFrame(registros).reindex(columns=columnas).fillna("")
+    csv_str = df_out.to_csv(index=False)
+    body: Dict[str, Any] = {
+        "message": mensaje_commit,
+        "content": base64.b64encode(csv_str.encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    if sha:
+        body["sha"] = sha
+    resp_put = requests.put(url, headers=_github_headers(token), json=body, timeout=20)
+    resp_put.raise_for_status()
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def cargar_datos_github(
+    repo: str, branch: str, tiene_token: bool
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    token, _, _ = _obtener_github_config()
+    reg_aud, _ = _leer_csv_github(
+        repo, branch, GITHUB_PATH_AUDITORIA, token if tiene_token else None, COLUMNAS_AUDITORIA
+    )
+    reg_plan, _ = _leer_csv_github(
+        repo, branch, GITHUB_PATH_PLAN, token if tiene_token else None, COLUMNAS_PLAN_ACCION
+    )
+    return _normalizar_dataframes(reg_aud, reg_plan)
+
+
 def cargar_datos_sesion_local() -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Provee datos operativos de demostración y registros guardados en sesión mientras se conecta Sheets."""
+    """Carga los CSV base del repositorio en GitHub más los cambios en sesión local."""
     if "local_aud" not in st.session_state:
-        hoy = date.today().isoformat()
-        sem = obtener_semana_iso(date.today())
-        st.session_state["local_aud"] = [
-            {
-                "ID_Registro": "AUD-DEMO-1",
-                "Fecha_Auditoria": hoy,
-                "Semana_Periodo": sem,
-                "Ticket_ID": "#31751",
-                "Sitio_Regional": "1547 - Nuevo Colón (Oriente)",
-                "Frente": "Mesa de Ayuda",
-                "Analista_MDA": "Juan Carlos Montoya Hernandez",
-                "Hora_Recepcion": "09:44",
-                "Hora_Escalamiento_MDA": "09:48",
-                "Minutos_Escalamiento": 4,
-                "Cumple_MDA_15m": True,
-                "Tecnico_Sitio": "N/A",
-                "Hora_Primera_Nota_Sitio": "",
-                "Minutos_Respuesta_Sitio": "",
-                "Cumple_Sitio_1h": "",
-                "Uso_Plantilla": "Cumple",
-                "Ortografia_Coherencia": "Cumple",
-                "Evidencia_Adjunta": "Sí",
-                "Estado_Ticket": "Cerrado",
-                "Puntaje_Calidad": 100,
-                "Hallazgo_Detalle": "Escalamiento óptimo en 4 min con plantilla completa.",
-                "Accion_Recomendada": "Mantener estándar operativo.",
-                "Plantilla_Generada": "",
-            },
-            {
-                "ID_Registro": "AUD-DEMO-2",
-                "Fecha_Auditoria": hoy,
-                "Semana_Periodo": sem,
-                "Ticket_ID": "#31331",
-                "Sitio_Regional": "9000 - Avianca (Dirección General)",
-                "Frente": "Soporte en Sitio",
-                "Analista_MDA": "N/A",
-                "Hora_Recepcion": "09:19",
-                "Hora_Escalamiento_MDA": "",
-                "Minutos_Escalamiento": "",
-                "Cumple_MDA_15m": "",
-                "Tecnico_Sitio": "Jesus Alfredo Jimenez",
-                "Hora_Primera_Nota_Sitio": "09:22",
-                "Minutos_Respuesta_Sitio": 3,
-                "Cumple_Sitio_1h": True,
-                "Uso_Plantilla": "Cumple",
-                "Ortografia_Coherencia": "Cumple",
-                "Evidencia_Adjunta": "Sí",
-                "Estado_Ticket": "En espera",
-                "Puntaje_Calidad": 100,
-                "Hallazgo_Detalle": "Respuesta inmediata en sitio (3 min) y agendamiento formal con soporte.",
-                "Accion_Recomendada": "Cerrar con acta al finalizar intervención.",
-                "Plantilla_Generada": "",
-            },
-        ]
+        st.session_state["local_aud"] = _leer_csv_local(GITHUB_PATH_AUDITORIA, COLUMNAS_AUDITORIA)
     if "local_plan" not in st.session_state:
-        hoy = date.today().isoformat()
-        sem = obtener_semana_iso(date.today())
-        st.session_state["local_plan"] = [
-            {
-                "ID_Accion": "PA-DEMO-1",
-                "Fecha_Creacion": hoy,
-                "Semana_Periodo": sem,
-                "Frente": "Mesa de Ayuda",
-                "Hallazgo_Asociado": "Priorización de cola de entrada en Dirección General",
-                "Accion_Correctiva": "Garantizar escalamiento <= 15 minutos desde la recepción del caso.",
-                "Responsable": "Coordinación Mesa de Ayuda",
-                "Fecha_Compromiso": (date.today() + timedelta(days=3)).isoformat(),
-                "Estado_Accion": "En Proceso",
-            }
-        ]
+        st.session_state["local_plan"] = _leer_csv_local(GITHUB_PATH_PLAN, COLUMNAS_PLAN_ACCION)
     return _normalizar_dataframes(
         st.session_state["local_aud"], st.session_state["local_plan"]
     )
 
 
 def registrar_filas_auditoria(filas: List[Dict[str, Any]]) -> None:
-    """Agrega filas en Google Sheets (si está conectado) o en sesión local."""
+    """Agrega filas en GitHub (principal), Google Sheets (opcional) o sesión local."""
     if not filas:
         return
-    if not sheets_configurado():
-        st.session_state.setdefault("local_aud", [])
-        st.session_state["local_aud"].extend(filas)
+    if github_configurado():
+        token, repo, branch = _obtener_github_config()
+        if token:
+            actuales, _ = _leer_csv_github(repo, branch, GITHUB_PATH_AUDITORIA, token, COLUMNAS_AUDITORIA)
+            actuales.extend(filas)
+            _escribir_csv_github(
+                repo,
+                branch,
+                GITHUB_PATH_AUDITORIA,
+                token,
+                actuales,
+                COLUMNAS_AUDITORIA,
+                f"chore(data): registrar {len(filas)} auditoria(s) de calidad",
+            )
+            cargar_datos_github.clear()
+            return
+    if sheets_configurado():
+        sh = obtener_spreadsheet()
+        ws = sh.worksheet(WS_AUDITORIA)
+        matriz = [[fila.get(col, "") for col in COLUMNAS_AUDITORIA] for fila in filas]
+        ws.append_rows(matriz, value_input_option="USER_ENTERED")
+        cargar_datos_sheets.clear()
         return
-    sh = obtener_spreadsheet()
-    ws = sh.worksheet(WS_AUDITORIA)
-    matriz = [[fila.get(col, "") for col in COLUMNAS_AUDITORIA] for fila in filas]
-    ws.append_rows(matriz, value_input_option="USER_ENTERED")
-    cargar_datos_sheets.clear()
+    st.session_state.setdefault("local_aud", _leer_csv_local(GITHUB_PATH_AUDITORIA, COLUMNAS_AUDITORIA))
+    st.session_state["local_aud"].extend(filas)
 
 
 def registrar_plan_accion(fila: Dict[str, Any]) -> None:
-    """Agrega un plan de acción en Google Sheets o en sesión local."""
-    if not sheets_configurado():
-        st.session_state.setdefault("local_plan", [])
-        st.session_state["local_plan"].append(fila)
-        return
-    sh = obtener_spreadsheet()
-    ws = sh.worksheet(WS_PLAN_ACCION)
-    ws.append_row(
-        [fila.get(col, "") for col in COLUMNAS_PLAN_ACCION],
-        value_input_option="USER_ENTERED",
-    )
-    cargar_datos_sheets.clear()
+    """Agrega un plan de acción en GitHub, Google Sheets o sesión local."""
+    registrar_planes_accion_lote([fila])
 
 
 def registrar_planes_accion_lote(filas: List[Dict[str, Any]]) -> None:
-    """Agrega múltiples planes de acción en Google Sheets o en sesión local."""
+    """Agrega múltiples planes de acción en GitHub, Google Sheets o sesión local."""
     if not filas:
         return
-    if not sheets_configurado():
-        st.session_state.setdefault("local_plan", [])
-        st.session_state["local_plan"].extend(filas)
+    if github_configurado():
+        token, repo, branch = _obtener_github_config()
+        if token:
+            actuales, _ = _leer_csv_github(repo, branch, GITHUB_PATH_PLAN, token, COLUMNAS_PLAN_ACCION)
+            actuales.extend(filas)
+            _escribir_csv_github(
+                repo,
+                branch,
+                GITHUB_PATH_PLAN,
+                token,
+                actuales,
+                COLUMNAS_PLAN_ACCION,
+                f"chore(data): registrar {len(filas)} plan(es) de accion",
+            )
+            cargar_datos_github.clear()
+            return
+    if sheets_configurado():
+        sh = obtener_spreadsheet()
+        ws = sh.worksheet(WS_PLAN_ACCION)
+        matriz = [[fila.get(col, "") for col in COLUMNAS_PLAN_ACCION] for fila in filas]
+        ws.append_rows(matriz, value_input_option="USER_ENTERED")
+        cargar_datos_sheets.clear()
         return
-    sh = obtener_spreadsheet()
-    ws = sh.worksheet(WS_PLAN_ACCION)
-    matriz = [[fila.get(col, "") for col in COLUMNAS_PLAN_ACCION] for fila in filas]
-    ws.append_rows(matriz, value_input_option="USER_ENTERED")
-    cargar_datos_sheets.clear()
+    st.session_state.setdefault("local_plan", _leer_csv_local(GITHUB_PATH_PLAN, COLUMNAS_PLAN_ACCION))
+    st.session_state["local_plan"].extend(filas)
 
 
 def obtener_cliente_gemini() -> genai.Client:
@@ -726,7 +811,31 @@ INFORME:
 def actualizar_celda_por_id(
     nombre_hoja: str, col_id: str, valor_id: str, actualizaciones: Dict[str, Any]
 ) -> bool:
-    """Actualiza columnas específicas de un registro por su ID único."""
+    """Actualiza columnas específicas de un registro en GitHub, Google Sheets o sesión local."""
+    if github_configurado():
+        token, repo, branch = _obtener_github_config()
+        if token:
+            es_plan = nombre_hoja == WS_PLAN_ACCION
+            path_rel = GITHUB_PATH_PLAN if es_plan else GITHUB_PATH_AUDITORIA
+            cols = COLUMNAS_PLAN_ACCION if es_plan else COLUMNAS_AUDITORIA
+            registros, _ = _leer_csv_github(repo, branch, path_rel, token, cols)
+            actualizado = False
+            for fila in registros:
+                if str(fila.get(col_id, "")) == str(valor_id):
+                    fila.update(actualizaciones)
+                    actualizado = True
+            if actualizado:
+                _escribir_csv_github(
+                    repo,
+                    branch,
+                    path_rel,
+                    token,
+                    registros,
+                    cols,
+                    f"chore(data): actualizar {valor_id}",
+                )
+                cargar_datos_github.clear()
+            return actualizado
     if not sheets_configurado():
         clave_local = "local_plan" if nombre_hoja == WS_PLAN_ACCION else "local_aud"
         filas_local = st.session_state.get(clave_local, [])
@@ -1119,7 +1228,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
         """
         <div class="exec-banner">
             <h1>Registro de Auditoría y Plan de Acción</h1>
-            <p>Cálculo automático de tiempos ANS y persistencia directa en BD_Monitoreo_Calidad</p>
+            <p>Cálculo automático de tiempos ANS y persistencia directa en GitHub (data/*.csv)</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1138,7 +1247,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
     with t_shot:
         st.subheader("Evaluación de Muestra en PDF Consolidado o Pantallazo (Revisión Previa)")
         st.caption(
-            "Sube un PDF con los pantallazos de 3 a 4 casos (o una imagen individual). Revisa y ajusta los hallazgos y plantillas antes de guardar en Google Sheets."
+            "Sube un PDF con los pantallazos de 3 a 4 casos (o una imagen individual). Revisa y ajusta los hallazgos y plantillas antes de guardar en la base."
         )
         img_file = st.file_uploader(
             "Subir PDF consolidado (.pdf) o pantallazo (.png, .jpg, .webp)",
@@ -1320,22 +1429,22 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     key="dl_shot_docx",
                 )
-                if c_exp3.button(f"Guardar en Google Sheets ({len(filas_a_guardar)})", key="btn_save_shot"):
+                if c_exp3.button(f"Guardar en {destino_activo_label()} ({len(filas_a_guardar)})", key="btn_save_shot"):
                     registrar_filas_auditoria(filas_a_guardar)
                     if planes_auto:
                         registrar_planes_accion_lote(planes_auto)
                     st.session_state.pop("shot_eval_cases", None)
                     st.session_state.pop("shot_eval_summary", None)
-                    st.success(f"{len(filas_a_guardar)} casos guardados en Google Sheets (BD_Monitoreo_Calidad).")
+                    st.success(f"{len(filas_a_guardar)} casos guardados en {destino_activo_label()}.")
                     st.rerun()
 
     with t_report:
         st.subheader("Alimentar Reporte desde Informes Operativos")
-        st.caption("Carga un informe semanal (.txt, .md, .csv) o pega el texto operativo para extraer tickets y planes hacia Google Sheets.")
+        st.caption("Carga un informe semanal (.txt, .md, .csv) o pega el texto operativo para extraer tickets y planes hacia la base de datos.")
         rep_file = st.file_uploader("Subir informe (.txt, .md, .csv)", type=["txt", "md", "csv"], key="rep_file_up")
         rep_txt_default = rep_file.getvalue().decode("utf-8", errors="ignore") if rep_file is not None else ""
         rep_texto = st.text_area("Contenido del informe", value=rep_txt_default, height=180, key="rep_txt_area")
-        if st.button("Extraer Casos e Incorporar a Google Sheets", type="primary", key="btn_ingest_rep"):
+        if st.button("Extraer Casos e Incorporar a la Base", type="primary", key="btn_ingest_rep"):
             if len(rep_texto.strip()) < 15:
                 st.error("Ingresa o carga un informe válido antes de procesar.")
             else:
@@ -1398,7 +1507,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                         registrar_filas_auditoria(filas_inf)
                     if planes_inf:
                         registrar_planes_accion_lote(planes_inf)
-                    destino = "Google Sheets" if sheets_configurado() else "sesión actual (lista para migrar a Google Sheets)"
+                    destino = destino_activo_label()
                     st.success(f"Informe incorporado: {len(filas_inf)} tickets y {len(planes_inf)} planes guardados en {destino}.")
                     st.info(sanitizar_nomenclatura_frente(ext.get("executiveSummary", "")))
                 except Exception as exc:
@@ -1448,7 +1557,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
         hallazgo = st.text_area("Detalle del Hallazgo")
         accion_rec = st.text_input("Acción Recomendada")
 
-        if st.button("Guardar Auditoría en Google Sheets", type="primary"):
+        if st.button(f"Guardar Auditoría en {destino_activo_label()}", type="primary"):
             if not ticket_id.strip() or not sitio.strip():
                 st.error("Por favor completa el Ticket ID y la Regional/Sitio antes de guardar.")
             else:
@@ -1478,7 +1587,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                     "Plantilla_Generada": "",
                 }
                 registrar_filas_auditoria([nueva_fila])
-                st.success(f"Ticket {ticket_id} registrado exitosamente en Google Sheets.")
+                st.success(f"Ticket {ticket_id} registrado exitosamente en {destino_activo_label()}.")
                 st.rerun()
 
     with t_masiva:
@@ -1492,7 +1601,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
         if archivo is not None:
             df_up = pd.read_csv(archivo) if archivo.name.endswith(".csv") else pd.read_excel(archivo)
             st.dataframe(df_up.head(10), use_container_width=True)
-            if st.button("Procesar e Importar Lote a Google Sheets", type="primary"):
+            if st.button(f"Procesar e Importar Lote a {destino_activo_label()}", type="primary"):
                 filas_batch: List[Dict[str, Any]] = []
                 for _, row in df_up.iterrows():
                     f_str = str(row.get("Fecha_Auditoria", date.today().isoformat()))[:10]
@@ -1554,7 +1663,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
             nuevo_est = col_p2.selectbox("Nuevo Estado", OPCIONES_ESTADO_ACCION)
             if col_p3.button("Actualizar Estado"):
                 if actualizar_celda_por_id(WS_PLAN_ACCION, "ID_Accion", id_edit, {"Estado_Accion": nuevo_est}):
-                    st.success("Estado actualizado en Google Sheets.")
+                    st.success(f"Estado actualizado en {destino_activo_label()}.")
                     st.rerun()
 
         with st.expander("Crear Nuevo Plan de Acción"):
@@ -2107,48 +2216,35 @@ def vista_matriz_y_reportes(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> None
 # 7. ORQUESTADOR PRINCIPAL
 # ==============================================================================
 
-def _render_conector_google_sheets_sidebar() -> None:
-    """Permite conectar Service Account JSON y URL/ID de BD_Monitoreo_Calidad desde Streamlit."""
-    with st.sidebar.expander("Persistencia Google Sheets", expanded=not sheets_configurado()):
-        sa_file = st.file_uploader(
-            "Subir clave Service Account (.json)",
-            type=["json"],
-            key="sa_json_uploader",
-        )
-        if sa_file is not None:
-            try:
-                parsed = json.loads(sa_file.getvalue().decode("utf-8"))
-                if "client_email" in parsed and "private_key" in parsed:
-                    st.session_state["runtime_sa_info"] = parsed
-                    cargar_datos_sheets.clear()
-                    st.success(f"Cuenta cargada: {parsed['client_email']}")
-                else:
-                    st.error("El JSON no corresponde a una Cuenta de Servicio válida.")
-            except Exception as exc:
-                st.error(f"JSON inválido: {exc}")
-
-        sheet_ref = st.text_input(
-            "URL o ID de BD_Monitoreo_Calidad (opcional)",
-            value=st.session_state.get("runtime_sheet_ref", ""),
-            placeholder="https://docs.google.com/spreadsheets/d/...",
-            key="runtime_sheet_ref_input",
-        )
-        if sheet_ref != st.session_state.get("runtime_sheet_ref", ""):
-            st.session_state["runtime_sheet_ref"] = sheet_ref
-            cargar_datos_sheets.clear()
-
-        sa_actual = _obtener_credenciales_sa()
-        if sa_actual:
-            st.caption(f"Service Account: `{sa_actual.get('client_email', '')}`")
-            if st.session_state.get("local_aud") and st.button(
-                "Migrar datos de sesión a Sheets", key="btn_migrate_sheets"
-            ):
-                registrar_filas_auditoria(st.session_state.get("local_aud", []))
-                registrar_planes_accion_lote(st.session_state.get("local_plan", []))
-                st.session_state.pop("local_aud", None)
-                st.session_state.pop("local_plan", None)
-                st.success("Datos migrados a Google Sheets.")
-                st.rerun()
+def _render_conector_persistencia_sidebar(
+    df_aud: pd.DataFrame, df_plan: pd.DataFrame
+) -> None:
+    """Muestra estado de persistencia en GitHub y respaldos CSV descargables."""
+    _, repo, branch = _obtener_github_config()
+    with st.sidebar.expander("Persistencia en GitHub", expanded=not github_configurado()):
+        st.caption(f"Repo: `{repo}` ({branch})")
+        if github_configurado():
+            st.success("Guardado automático activo en data/*.csv")
+        else:
+            st.caption(
+                "Para guardar cambios permanentes desde Streamlit, agrega `GITHUB_TOKEN` en **Settings → Secrets**."
+            )
+        if not df_aud.empty:
+            st.download_button(
+                "Descargar auditoria_tickets.csv",
+                data=df_aud.reindex(columns=COLUMNAS_AUDITORIA).fillna("").to_csv(index=False).encode("utf-8"),
+                file_name="auditoria_tickets.csv",
+                mime="text/csv",
+                key="dl_gh_aud_csv",
+            )
+        if not df_plan.empty:
+            st.download_button(
+                "Descargar plan_accion.csv",
+                data=df_plan.reindex(columns=COLUMNAS_PLAN_ACCION).fillna("").to_csv(index=False).encode("utf-8"),
+                file_name="plan_accion.csv",
+                mime="text/csv",
+                key="dl_gh_plan_csv",
+            )
 
 
 def main() -> None:
@@ -2172,41 +2268,45 @@ def main() -> None:
     )
 
     if st.sidebar.button("Actualizar Datos (Limpiar Caché)"):
+        cargar_datos_github.clear()
         cargar_datos_sheets.clear()
         st.rerun()
 
-    _render_conector_google_sheets_sidebar()
-
-    sheets_error: Optional[str] = None
-    conectado_sheets = False
+    persistencia_error: Optional[str] = None
+    conectado_remoto = False
     df_aud, df_plan = pd.DataFrame(columns=COLUMNAS_AUDITORIA), pd.DataFrame(columns=COLUMNAS_PLAN_ACCION)
 
-    if sheets_configurado():
+    if github_configurado():
+        _, repo, branch = _obtener_github_config()
+        try:
+            with st.spinner(f"Sincronizando base de datos en GitHub ({repo})..."):
+                df_aud, df_plan = cargar_datos_github(repo, branch, True)
+            conectado_remoto = True
+            st.sidebar.success(f"GitHub conectado ({repo.split('/')[-1]})")
+        except Exception as exc:
+            persistencia_error = f"No se pudo sincronizar con GitHub ({repo}): {exc}"
+    elif sheets_configurado():
         try:
             cache_sig = f"{(_obtener_credenciales_sa() or {}).get('client_email', '')}:{_obtener_spreadsheet_id_config() or SPREADSHEET_NAME}"
             with st.spinner("Sincronizando con Google Sheets (BD_Monitoreo_Calidad)..."):
                 df_aud, df_plan = cargar_datos_sheets(cache_sig)
-            conectado_sheets = True
+            conectado_remoto = True
             st.sidebar.success("Google Sheets conectado")
-        except SpreadsheetNotFound:
-            sheets_error = (
-                f"No se encontró la hoja '{SPREADSHEET_NAME}'. Compártela con tu Service Account como Editor o pega su URL/ID en la barra lateral."
-            )
-        except APIError as exc:
-            sheets_error = f"Error de API de Google Sheets (permisos o cuota): {exc}"
         except Exception as exc:
-            sheets_error = f"No se pudo sincronizar Google Sheets: {exc}"
+            persistencia_error = f"No se pudo sincronizar Google Sheets: {exc}"
     else:
-        st.sidebar.warning("Modo sesión local (sin Google Sheets)")
+        st.sidebar.info("Base del repo + sesión actual")
 
-    if not conectado_sheets:
+    if not conectado_remoto:
         df_aud, df_plan = cargar_datos_sesion_local()
-        if sheets_error:
-            st.warning(f"⚠️ {sheets_error} — Trabajando temporalmente en modo sesión local.")
+        if persistencia_error:
+            st.warning(f"⚠️ {persistencia_error} — Trabajando temporalmente con la copia local del repositorio.")
         else:
             st.info(
-                "💡 **Persistencia en Google Sheets:** Sube tu archivo `.json` de Cuenta de Servicio en **Persistencia Google Sheets** (barra lateral izquierda) o configura `[gcp_service_account]` en **App Settings > Secrets** para guardar todo directamente en `BD_Monitoreo_Calidad`."
+                "💡 **Persistencia automática en GitHub:** El tablero ya lee los datos de `data/` en tu repositorio. Para que cada auditoría nueva haga commit directo en GitHub, agrega únicamente `GITHUB_TOKEN = \"tu_token\"` en **Gestionar la aplicación → Settings → Secrets**."
             )
+
+    _render_conector_persistencia_sidebar(df_aud, df_plan)
 
     df_filtrado, df_prev = aplicar_filtros_globales(df_aud)
 

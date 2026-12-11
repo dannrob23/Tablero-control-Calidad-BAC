@@ -1,0 +1,3 @@
+ID_Accion,Fecha_Creacion,Semana_Periodo,Frente,Hallazgo_Asociado,Accion_Correctiva,Responsable,Fecha_Compromiso,Estado_Accion
+PA-BAC-001,2026-12-03,2026-S49,Mesa de Ayuda,"Demoras > 15 min en asignación inicial de Dirección General (#31415)","Priorizar triaje y escalamiento de cola de entrada para garantizar asignaciones en <= 15 minutos.",Coordinación Mesa de Ayuda,2026-12-10,En Proceso
+PA-BAC-002,2026-12-03,2026-S49,Soporte en Sitio,"Primera nota tardía o casos sin evidencia de cierre (#31697, #31421)","Registrar nota de contacto inicial en < 60 min y adjuntar acta o soporte inmediatamente al finalizar atención en sitio.",Coordinación Soporte en Sitio,2026-12-10,Pendiente
