@@ -1,0 +1,210 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'dcrobles23@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateStr(s) {
+      return s is string && s.size() == 10 && s.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidWeekStr(s) {
+      return s is string && s.size() >= 6 && s.size() <= 12 && s.matches('^\\d{4}-S\\d{2}$');
+    }
+
+    function isOptionalNumber(v, minVal, maxVal) {
+      return v == null || ((v is int || v is float) && v >= minVal && v <= maxVal);
+    }
+
+    function isOptionalBool(v) {
+      return v == null || v is bool;
+    }
+
+    function isValidAuditTicket(data) {
+      return data.keys().hasAll([
+        'ID_Registro', 'Fecha_Auditoria', 'Semana_Periodo', 'Ticket_ID', 'Sitio_Regional',
+        'Frente', 'Analista_MDA', 'Hora_Recepcion', 'Hora_Escalamiento_MDA',
+        'Minutos_Escalamiento', 'Cumple_MDA_15m', 'Tecnico_Sitio', 'Hora_Primera_Nota_Sitio',
+        'Minutos_Respuesta_Sitio', 'Cumple_Sitio_1h', 'Uso_Plantilla', 'Ortografia_Coherencia',
+        'Evidencia_Adjunta', 'Estado_Ticket', 'Puntaje_Calidad', 'Hallazgo_Detalle',
+        'Accion_Recomendada', 'sourceType', 'generatedTemplate', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ID_Registro', 'Fecha_Auditoria', 'Semana_Periodo', 'Ticket_ID', 'Sitio_Regional',
+        'Frente', 'Analista_MDA', 'Hora_Recepcion', 'Hora_Escalamiento_MDA',
+        'Minutos_Escalamiento', 'Cumple_MDA_15m', 'Tecnico_Sitio', 'Hora_Primera_Nota_Sitio',
+        'Minutos_Respuesta_Sitio', 'Cumple_Sitio_1h', 'Uso_Plantilla', 'Ortografia_Coherencia',
+        'Evidencia_Adjunta', 'Estado_Ticket', 'Puntaje_Calidad', 'Hallazgo_Detalle',
+        'Accion_Recomendada', 'sourceType', 'generatedTemplate', 'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ID_Registro)
+      && isValidDateStr(data.Fecha_Auditoria)
+      && isValidWeekStr(data.Semana_Periodo)
+      && data.Ticket_ID is string && data.Ticket_ID.size() >= 2 && data.Ticket_ID.size() <= 40
+      && data.Sitio_Regional is string && data.Sitio_Regional.size() >= 2 && data.Sitio_Regional.size() <= 100
+      && data.Frente in ['Mesa de Ayuda', 'Soporte en Sitio']
+      && data.Analista_MDA is string && data.Analista_MDA.size() <= 100
+      && data.Hora_Recepcion is string && data.Hora_Recepcion.size() <= 8
+      && data.Hora_Escalamiento_MDA is string && data.Hora_Escalamiento_MDA.size() <= 8
+      && isOptionalNumber(data.Minutos_Escalamiento, 0, 1440)
+      && isOptionalBool(data.Cumple_MDA_15m)
+      && data.Tecnico_Sitio is string && data.Tecnico_Sitio.size() <= 100
+      && data.Hora_Primera_Nota_Sitio is string && data.Hora_Primera_Nota_Sitio.size() <= 8
+      && isOptionalNumber(data.Minutos_Respuesta_Sitio, 0, 1440)
+      && isOptionalBool(data.Cumple_Sitio_1h)
+      && data.Uso_Plantilla in ['Cumple', 'Parcial', 'No Cumple']
+      && data.Ortografia_Coherencia in ['Cumple', 'Con Observaciones', 'No Cumple']
+      && data.Evidencia_Adjunta in ['Sí', 'No', 'N/A']
+      && data.Estado_Ticket in ['Abierto', 'En espera', 'Cerrado']
+      && (data.Puntaje_Calidad is int || data.Puntaje_Calidad is float)
+      && data.Puntaje_Calidad >= 0 && data.Puntaje_Calidad <= 100
+      && data.Hallazgo_Detalle is string && data.Hallazgo_Detalle.size() <= 1500
+      && data.Accion_Recomendada is string && data.Accion_Recomendada.size() <= 1500
+      && data.sourceType in ['manual', 'csv_excel', 'report_ai', 'screenshot_ai', 'demo_seed']
+      && data.generatedTemplate is string && data.generatedTemplate.size() <= 4000
+      && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidActionPlan(data) {
+      return data.keys().hasAll([
+        'ID_Accion', 'Fecha_Creacion', 'Semana_Periodo', 'Frente', 'Hallazgo_Asociado',
+        'Accion_Correctiva', 'Responsable', 'Fecha_Compromiso', 'Estado_Accion',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ID_Accion', 'Fecha_Creacion', 'Semana_Periodo', 'Frente', 'Hallazgo_Asociado',
+        'Accion_Correctiva', 'Responsable', 'Fecha_Compromiso', 'Estado_Accion',
+        'ownerId', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ID_Accion)
+      && isValidDateStr(data.Fecha_Creacion)
+      && isValidWeekStr(data.Semana_Periodo)
+      && data.Frente in ['Mesa de Ayuda', 'Soporte en Sitio']
+      && data.Hallazgo_Asociado is string && data.Hallazgo_Asociado.size() >= 1 && data.Hallazgo_Asociado.size() <= 1000
+      && data.Accion_Correctiva is string && data.Accion_Correctiva.size() >= 1 && data.Accion_Correctiva.size() <= 1000
+      && data.Responsable is string && data.Responsable.size() >= 1 && data.Responsable.size() <= 120
+      && isValidDateStr(data.Fecha_Compromiso)
+      && data.Estado_Accion in ['Pendiente', 'En Proceso', 'Cerrada']
+      && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidIngestedReport(data) {
+      return data.keys().hasAll([
+        'ID_Informe', 'fileName', 'sourceFormat', 'executiveSummary',
+        'ticketsCount', 'plansCount', 'ownerId', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'ID_Informe', 'fileName', 'sourceFormat', 'executiveSummary',
+        'ticketsCount', 'plansCount', 'ownerId', 'createdAt'
+      ])
+      && isValidId(data.ID_Informe)
+      && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 180
+      && data.sourceFormat in ['csv_excel', 'ai_report', 'ai_screenshot']
+      && data.executiveSummary is string && data.executiveSummary.size() <= 3000
+      && (data.ticketsCount is int || data.ticketsCount is float)
+      && data.ticketsCount >= 0 && data.ticketsCount <= 500
+      && (data.plansCount is int || data.plansCount is float)
+      && data.plansCount >= 0 && data.plansCount <= 500
+      && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+      && data.createdAt is timestamp;
+    }
+
+    match /audit_tickets/{ticketDocId} {
+      allow get: if isValidId(ticketDocId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(ticketDocId)
+        && isValidAuditTicket(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(ticketDocId)
+        && isValidAuditTicket(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().Estado_Ticket != 'Cerrado'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['Estado_Ticket', 'Hallazgo_Detalle', 'Accion_Recomendada', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(ticketDocId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /action_plans/{planId} {
+      allow get: if isValidId(planId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(planId)
+        && isValidActionPlan(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(planId)
+        && isValidActionPlan(incoming())
+        && (isOwner(existing().ownerId) || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().Estado_Accion != 'Cerrada'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['Estado_Accion', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(planId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /ingested_reports/{reportId} {
+      allow get: if isValidId(reportId) && (isOwner(existing().ownerId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(reportId)
+        && isValidIngestedReport(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(reportId) && (isOwner(existing().ownerId) || isAdmin());
+    }
+  }
+}

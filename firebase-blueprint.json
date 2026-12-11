@@ -1,0 +1,304 @@
+{
+  "entities": {
+    "AuditTicket": {
+      "title": "AuditTicket",
+      "description": "Registro auditado de calidad y cumplimiento ANS para Mesa de Ayuda (N1) o Soporte en Sitio (N2).",
+      "type": "object",
+      "properties": {
+        "ID_Registro": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "Fecha_Auditoria": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "Semana_Periodo": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 12,
+          "pattern": "^\\d{4}-S\\d{2}$"
+        },
+        "Ticket_ID": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "Sitio_Regional": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "Frente": {
+          "type": "string",
+          "enum": ["Mesa de Ayuda", "Soporte en Sitio"]
+        },
+        "Analista_MDA": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "Hora_Recepcion": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "Hora_Escalamiento_MDA": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "Minutos_Escalamiento": {
+          "type": "number"
+        },
+        "Cumple_MDA_15m": {
+          "type": "boolean"
+        },
+        "Tecnico_Sitio": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "Hora_Primera_Nota_Sitio": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "Minutos_Respuesta_Sitio": {
+          "type": "number"
+        },
+        "Cumple_Sitio_1h": {
+          "type": "boolean"
+        },
+        "Uso_Plantilla": {
+          "type": "string",
+          "enum": ["Cumple", "Parcial", "No Cumple"]
+        },
+        "Ortografia_Coherencia": {
+          "type": "string",
+          "enum": ["Cumple", "Con Observaciones", "No Cumple"]
+        },
+        "Evidencia_Adjunta": {
+          "type": "string",
+          "enum": ["Sí", "No", "N/A"]
+        },
+        "Estado_Ticket": {
+          "type": "string",
+          "enum": ["Abierto", "En espera", "Cerrado"]
+        },
+        "Puntaje_Calidad": {
+          "type": "number"
+        },
+        "Hallazgo_Detalle": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "Accion_Recomendada": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["manual", "csv_excel", "report_ai", "screenshot_ai", "demo_seed"]
+        },
+        "generatedTemplate": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ID_Registro",
+        "Fecha_Auditoria",
+        "Semana_Periodo",
+        "Ticket_ID",
+        "Sitio_Regional",
+        "Frente",
+        "Analista_MDA",
+        "Hora_Recepcion",
+        "Hora_Escalamiento_MDA",
+        "Minutos_Escalamiento",
+        "Cumple_MDA_15m",
+        "Tecnico_Sitio",
+        "Hora_Primera_Nota_Sitio",
+        "Minutos_Respuesta_Sitio",
+        "Cumple_Sitio_1h",
+        "Uso_Plantilla",
+        "Ortografia_Coherencia",
+        "Evidencia_Adjunta",
+        "Estado_Ticket",
+        "Puntaje_Calidad",
+        "Hallazgo_Detalle",
+        "Accion_Recomendada",
+        "sourceType",
+        "generatedTemplate",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActionPlan": {
+      "title": "ActionPlan",
+      "description": "Plan de acción correctivo asociado a hallazgos operativos N1 o N2.",
+      "type": "object",
+      "properties": {
+        "ID_Accion": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "Fecha_Creacion": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "Semana_Periodo": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 12,
+          "pattern": "^\\d{4}-S\\d{2}$"
+        },
+        "Frente": {
+          "type": "string",
+          "enum": ["Mesa de Ayuda", "Soporte en Sitio"]
+        },
+        "Hallazgo_Asociado": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "Accion_Correctiva": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "Responsable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "Fecha_Compromiso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "Estado_Accion": {
+          "type": "string",
+          "enum": ["Pendiente", "En Proceso", "Cerrada"]
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ID_Accion",
+        "Fecha_Creacion",
+        "Semana_Periodo",
+        "Frente",
+        "Hallazgo_Asociado",
+        "Accion_Correctiva",
+        "Responsable",
+        "Fecha_Compromiso",
+        "Estado_Accion",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "IngestedReport": {
+      "title": "IngestedReport",
+      "description": "Registro de informe o lote procesado que alimenta las métricas del tablero.",
+      "type": "object",
+      "properties": {
+        "ID_Informe": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "sourceFormat": {
+          "type": "string",
+          "enum": ["csv_excel", "ai_report", "ai_screenshot"]
+        },
+        "executiveSummary": {
+          "type": "string",
+          "maxLength": 3000
+        },
+        "ticketsCount": {
+          "type": "number"
+        },
+        "plansCount": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ID_Informe",
+        "fileName",
+        "sourceFormat",
+        "executiveSummary",
+        "ticketsCount",
+        "plansCount",
+        "ownerId",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/audit_tickets/{ticketDocId}": {
+      "schema": {
+        "$ref": "#/entities/AuditTicket"
+      },
+      "description": "Auditorías de tickets N1/N2 pertenecientes al auditor autenticado."
+    },
+    "/action_plans/{planId}": {
+      "schema": {
+        "$ref": "#/entities/ActionPlan"
+      },
+      "description": "Planes de acción correctivos vinculados a hallazgos de calidad."
+    },
+    "/ingested_reports/{reportId}": {
+      "schema": {
+        "$ref": "#/entities/IngestedReport"
+      },
+      "description": "Bitácora de informes cargados y evaluaciones de pantallazos."
+    }
+  }
+}

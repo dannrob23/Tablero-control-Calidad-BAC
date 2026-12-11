@@ -1,0 +1,307 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildLeaderboard,
+  calculateElapsedMinutes,
+  calculateQualityScore,
+  computeKpiSummary,
+  getIsoWeekPeriod,
+  parseCsvBatch,
+  type AuditTicket,
+} from './itsmAnalytics';
+
+test('calculateElapsedMinutes handles normal and cross-midnight intervals', () => {
+  assert.equal(calculateElapsedMinutes('08:00', '08:15'), 15);
+  assert.equal(calculateElapsedMinutes('09:10', '10:05'), 55);
+  assert.equal(calculateElapsedMinutes('23:50', '00:05'), 15);
+  assert.equal(calculateElapsedMinutes('invalid', '08:15'), null);
+});
+
+test('calculateQualityScore computes exact weighted 0-100 score for Mesa de Ayuda and Soporte en Sitio', () => {
+  const perfectMda = calculateQualityScore({
+    front: 'Mesa de Ayuda',
+    cumpleMda: true,
+    cumpleSitio: null,
+    usoPlantilla: 'Cumple',
+    ortografia: 'Cumple',
+    evidencia: 'Sí',
+  });
+  assert.equal(perfectMda, 100);
+
+  const partialSitio = calculateQualityScore({
+    front: 'Soporte en Sitio',
+    cumpleMda: null,
+    cumpleSitio: false,
+    usoPlantilla: 'Parcial',
+    ortografia: 'Con Observaciones',
+    evidencia: 'No',
+  });
+  assert.equal(partialSitio, 22);
+});
+
+test('getIsoWeekPeriod computes standard ISO week format', () => {
+  assert.equal(getIsoWeekPeriod('2026-12-07'), '2026-S50');
+});
+
+test('computeKpiSummary and buildLeaderboard calculate accurate metrics', () => {
+  const sample: AuditTicket[] = [
+    {
+      ID_Registro: 'AUD-1',
+      Fecha_Auditoria: '2026-12-07',
+      Semana_Periodo: '2026-S50',
+      Ticket_ID: 'INC-1001',
+      Sitio_Regional: 'Bogotá - Sede Central',
+      Frente: 'Mesa de Ayuda',
+      Analista_MDA: 'Laura Gómez',
+      Hora_Recepcion: '08:00',
+      Hora_Escalamiento_MDA: '08:10',
+      Minutos_Escalamiento: 10,
+      Cumple_MDA_15m: true,
+      Tecnico_Sitio: 'N/A',
+      Hora_Primera_Nota_Sitio: '',
+      Minutos_Respuesta_Sitio: null,
+      Cumple_Sitio_1h: null,
+      Uso_Plantilla: 'Cumple',
+      Ortografia_Coherencia: 'Cumple',
+      Evidencia_Adjunta: 'Sí',
+      Estado_Ticket: 'Cerrado',
+      Puntaje_Calidad: 100,
+      Hallazgo_Detalle: '',
+      Accion_Recomendada: '',
+    },
+    {
+      ID_Registro: 'AUD-2',
+      Fecha_Auditoria: '2026-12-07',
+      Semana_Periodo: '2026-S50',
+      Ticket_ID: 'INC-1002',
+      Sitio_Regional: 'Medellín - Regional Norte',
+      Frente: 'Soporte en Sitio',
+      Analista_MDA: 'N/A',
+      Hora_Recepcion: '09:00',
+      Hora_Escalamiento_MDA: '',
+      Minutos_Escalamiento: null,
+      Cumple_MDA_15m: null,
+      Tecnico_Sitio: 'Carlos Ruiz',
+      Hora_Primera_Nota_Sitio: '10:05',
+      Minutos_Respuesta_Sitio: 65,
+      Cumple_Sitio_1h: false,
+      Uso_Plantilla: 'Parcial',
+      Ortografia_Coherencia: 'Cumple',
+      Evidencia_Adjunta: 'No',
+      Estado_Ticket: 'Abierto',
+      Puntaje_Calidad: 32,
+      Hallazgo_Detalle: 'Supera 1h sin evidencia adjunta',
+      Accion_Recomendada: 'Adjuntar acta y cerrar ticket',
+    },
+  ];
+
+  const kpi = computeKpiSummary(sample);
+  assert.equal(kpi.total, 2);
+  assert.equal(kpi.mdaPct, 100);
+  assert.equal(kpi.sitioPct, 0);
+  assert.equal(kpi.plantillaPct, 50);
+  assert.equal(kpi.ortografiaPct, 100);
+  assert.equal(kpi.alertas, 1);
+
+  const n1 = buildLeaderboard(sample, 'Mesa de Ayuda');
+  assert.equal(n1.length, 1);
+  assert.equal(n1[0].person, 'Laura Gómez');
+  assert.equal(n1[0].tier, 'Destacado');
+
+  const n2 = buildLeaderboard(sample, 'Soporte en Sitio');
+  assert.equal(n2.length, 1);
+  assert.equal(n2[0].tier, 'Requiere Retroalimentación');
+});
+
+test('parseCsvBatch parses CSV rows and computes SLA thresholds', () => {
+  const csv = [
+    'Fecha_Auditoria,Ticket_ID,Sitio_Regional,Frente,Analista_MDA,Hora_Recepcion,Hora_Escalamiento_MDA,Tecnico_Sitio,Hora_Primera_Nota_Sitio,Uso_Plantilla,Ortografia_Coherencia,Evidencia_Adjunta,Estado_Ticket',
+    '2026-12-08,INC-9001,Cali - Occidente,Mesa de Ayuda,Sofía Méndez,10:00,10:12,N/A,,Cumple,Cumple,Sí,Cerrado',
+    '2026-12-08,INC-9002,Cali - Occidente,Soporte en Sitio,N/A,10:00,,Andrés Torres,11:10,Cumple,Cumple,Sí,Cerrado',
+  ].join('\n');
+
+  const parsed = parseCsvBatch(csv);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].Minutos_Escalamiento, 12);
+  assert.equal(parsed[0].Cumple_MDA_15m, true);
+  assert.equal(parsed[0].Puntaje_Calidad, 100);
+  assert.equal(parsed[1].Minutos_Respuesta_Sitio, 70);
+  assert.equal(parsed[1].Cumple_Sitio_1h, false);
+  assert.equal(parsed[1].Puntaje_Calidad, 60);
+});
+
+import {
+  buildAuditTicketFromDraft,
+  formatCommitteeReviewClipboard,
+  normalizeEvaluatedTicket,
+  recalculateDraftMetrics,
+  synthesizeWeeklyReportData,
+  ticketToReviewDraft,
+} from './itsmAnalytics';
+
+test('normalizeEvaluatedTicket computes deterministic SLA and score from AI extraction', () => {
+  const normalized = normalizeEvaluatedTicket(
+    {
+      ticketId: 'INC-77889',
+      fechaAuditoria: '2026-12-10',
+      sitioRegional: 'Medellín - Regional Norte',
+      frente: 'Mesa de Ayuda',
+      responsable: 'Laura Gómez',
+      horaRecepcion: '14:00',
+      horaAtencion: '14:11',
+      usoPlantilla: 'Cumple',
+      ortografiaCoherencia: 'Cumple',
+      evidenciaAdjunta: 'Sí',
+      estadoTicket: 'Cerrado',
+      plantillaGenerada: 'PLANTILLA ESTÁNDAR...',
+    },
+    'screenshot_ai',
+    'TEST'
+  );
+  assert.equal(normalized.Minutos_Escalamiento, 11);
+  assert.equal(normalized.Cumple_MDA_15m, true);
+  assert.equal(normalized.Puntaje_Calidad, 100);
+  assert.equal(normalized.sourceType, 'screenshot_ai');
+  assert.equal(normalized.generatedTemplate, 'PLANTILLA ESTÁNDAR...');
+});
+
+test('normalizeEvaluatedTicket auto-classifies Mesa de Ayuda vs Soporte en Sitio from official roster', () => {
+  const sitioTech = normalizeEvaluatedTicket(
+    {
+      ticketId: 'INC-88001',
+      responsable: 'Yury Elizabeth Rico Hernandez',
+      horaRecepcion: '08:00',
+      horaAtencion: '08:40',
+    },
+    'report_ai',
+    'R1'
+  );
+  assert.equal(sitioTech.Frente, 'Soporte en Sitio');
+  assert.equal(sitioTech.Tecnico_Sitio, 'Yury Elizabeth Rico Hernandez');
+  assert.equal(sitioTech.Sitio_Regional, 'Centro de Copiado');
+  assert.equal(sitioTech.Cumple_Sitio_1h, true);
+
+  const mdaTech = normalizeEvaluatedTicket(
+    {
+      ticketId: 'INC-88002',
+      responsable: 'Heidy Yuliana Castro Lara',
+      horaRecepcion: '09:00',
+      horaAtencion: '09:10',
+    },
+    'report_ai',
+    'R2'
+  );
+  assert.equal(mdaTech.Frente, 'Mesa de Ayuda');
+  assert.equal(mdaTech.Analista_MDA, 'Heidy Yuliana Castro Lara');
+  assert.equal(mdaTech.Cumple_MDA_15m, true);
+});
+
+test('multi-case review draft helpers recalculate SLA, build tickets, and format committee summary', () => {
+  const baseTicket = normalizeEvaluatedTicket(
+    {
+      ticketId: 'INC-99100',
+      fechaAuditoria: '2026-12-10',
+      responsable: 'Carlos Andres Torres Gordillo',
+      horaRecepcion: '10:00',
+      horaAtencion: '10:22',
+      usoPlantilla: 'Parcial',
+      ortografiaCoherencia: 'Cumple',
+      evidenciaAdjunta: 'No',
+      estadoTicket: 'Abierto',
+      hallazgoDetalle: 'Escalamiento tardío y sin evidencia',
+      accionRecomendada: 'Completar plantilla y adjuntar captura',
+      plantillaGenerada: 'PLANTILLA ESTÁNDAR MESA DE AYUDA\nTicket: INC-99100',
+    },
+    'screenshot_ai',
+    'PDF1'
+  );
+
+  const draft = ticketToReviewDraft(baseTicket, {
+    caseNumber: 1,
+    paginaReferencia: 'Página 1',
+    resumenEvaluacion: 'Escalamiento en 22 min (>15m).',
+  });
+
+  // Initial draft fails SLA (22m > 15m), partial template (12), spelling OK (20), no evidence (0) -> 32
+  assert.equal(recalculateDraftMetrics(draft).score, 32);
+  assert.equal(recalculateDraftMetrics(draft).slaOk, false);
+
+  // Auditor reviews & adjusts before presenting (e.g. corrects evidence & escalation time)
+  const edited = {
+    ...draft,
+    horaAtencion: '10:12',
+    evidenciaAdjunta: 'Sí' as const,
+    usoPlantilla: 'Cumple' as const,
+    approved: true,
+  };
+  assert.equal(recalculateDraftMetrics(edited).minutes, 12);
+  assert.equal(recalculateDraftMetrics(edited).score, 100);
+
+  const built = buildAuditTicketFromDraft(edited, 'screenshot_ai', 'R1');
+  assert.equal(built.Frente, 'Mesa de Ayuda');
+  assert.equal(built.Analista_MDA, 'Carlos Andres Torres Gordillo');
+  assert.equal(built.Puntaje_Calidad, 100);
+
+  const excluded = { ...draft, draftId: 'EXCL', caseNumber: 2, ticketId: 'INC-EXCL', included: false };
+  const clipboard = formatCommitteeReviewClipboard('muestra_s50.pdf', 'Resumen ejecutivo de muestra.', [
+    edited,
+    excluded,
+  ]);
+  assert.ok(clipboard.includes('muestra_s50.pdf'));
+  assert.ok(clipboard.includes('Casos revisados: 1'));
+  assert.ok(clipboard.includes('INC-99100'));
+  assert.ok(!clipboard.includes('INC-EXCL'));
+  assert.ok(clipboard.includes('PLANTILLA ESTÁNDAR MESA DE AYUDA'));
+});
+
+test('synthesizeWeeklyReportData aggregates official Colsof report KPIs, findings, and custom narrative', () => {
+  const mdaOk = normalizeEvaluatedTicket(
+    {
+      ticketId: '31751',
+      fechaAuditoria: '2026-12-03',
+      sitioRegional: '1547 - Nuevo Colón (Oriente / Tunja)',
+      responsable: 'Juan Carlos Montoya Hernandez',
+      horaRecepcion: '09:44',
+      horaAtencion: '09:48',
+      usoPlantilla: 'Cumple',
+      ortografiaCoherencia: 'Cumple',
+      evidenciaAdjunta: 'Sí',
+      estadoTicket: 'Cerrado',
+    },
+    'manual',
+    '1'
+  );
+  const sitioFail = normalizeEvaluatedTicket(
+    {
+      ticketId: '31415',
+      fechaAuditoria: '2026-12-03',
+      sitioRegional: '9000 - Avianca (Dirección General)',
+      responsable: 'Brayan Duvan Alvarez Vega',
+      horaRecepcion: '09:00',
+      horaAtencion: '10:30',
+      usoPlantilla: 'Parcial',
+      ortografiaCoherencia: 'Cumple',
+      evidenciaAdjunta: 'No',
+      estadoTicket: 'Abierto',
+    },
+    'manual',
+    '2'
+  );
+
+  const report = synthesizeWeeklyReportData([mdaOk, sitioFail]);
+  assert.equal(report.totalCases, 2);
+  assert.equal(report.mdaPct, 100);
+  assert.equal(report.sitioPct, 0);
+  assert.equal(report.plantillaPct, 50);
+  assert.equal(report.alertsCount, 1);
+  assert.ok(report.mdaHitsText.includes('#31751'));
+  assert.ok(report.alertsText.includes('#31415'));
+  assert.ok(report.periodLabel.includes('2026-12-03'));
+  assert.ok(report.mdaStrengths.includes('#31751'));
+  assert.ok(report.sitioGaps.includes('#31415'));
+
+  const custom = synthesizeWeeklyReportData([mdaOk, sitioFail], 'Resumen personalizado de comité.');
+  assert.equal(custom.executiveNarrative, 'Resumen personalizado de comité.');
+});
+
+

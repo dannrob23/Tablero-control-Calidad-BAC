@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+*.tsbuildinfo
+.playwright-cli/
+.aistudio/
+__pycache__/
+*.pyc
+.env*
+!.env.example
+.streamlit/secrets.toml

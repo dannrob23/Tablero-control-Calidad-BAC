@@ -1,0 +1,465 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI, Type } from '@google/genai';
+import {
+  getIsoWeekPeriod,
+  normalizeEvaluatedTicket,
+  type ActionPlan,
+  type FrontType,
+} from './src/utils/itsmAnalytics.ts';
+import { TEAM_DIRECTORY } from './src/data/teamDirectory.ts';
+
+const OFFICIAL_ROSTER_GUIDE = [
+  'Nómina oficial del equipo técnico (usa esta clasificación exacta de frente):',
+  ...TEAM_DIRECTORY.map((m) => `- ${m.name} -> ${m.front} (${m.role})`),
+].join('\n');
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY no está configurada en el entorno del servidor.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+async function generateWithModelFallback<T>(
+  fn: (model: string) => Promise<T>
+): Promise<T> {
+  const models = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  let lastError: unknown;
+  for (let i = 0; i < models.length; i += 1) {
+    try {
+      return await fn(models[i]);
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const transient =
+        msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
+      if (!transient || i === models.length - 1) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 600));
+    }
+  }
+  throw lastError;
+}
+
+function formatGeminiError(error: unknown, fallback: string): { status: number; message: string } {
+  const raw = error instanceof Error ? error.message : String(error || fallback);
+  if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
+    return {
+      status: 503,
+      message: 'El motor de análisis IA está experimentando alta demanda temporal (503). Reintenta en unos segundos.',
+    };
+  }
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message: 'Se alcanzó temporalmente el límite de solicitudes de análisis IA. Intenta nuevamente en un momento.',
+    };
+  }
+  return { status: 500, message: raw || fallback };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '35mb' }));
+
+  // 1. Evaluar pantallazo de ticket auditado y generar plantilla ITSM estandarizada
+  app.post('/api/audit/evaluate-screenshot', async (req, res) => {
+    try {
+      const { imageBase64, mimeType, frontHint, auditorNotes } = req.body ?? {};
+      if (!imageBase64 || typeof imageBase64 !== 'string') {
+        res.status(400).json({ error: 'Debes adjuntar una imagen en base64.' });
+        return;
+      }
+
+      const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
+      const validMime =
+        typeof mimeType === 'string' && mimeType.startsWith('image/')
+          ? mimeType
+          : 'image/png';
+
+      const ai = getGeminiClient();
+
+      const prompt = `Analiza este pantallazo de un caso/ticket de soporte técnico TI (Mesa de Ayuda o Soporte en Sitio).
+Extrae todos los datos visibles y evalúa estrictamente la calidad operativa según las reglas ITSM/ANS:
+- Mesa de Ayuda: tiempo de escalamiento <= 15 minutos desde la hora de recepción.
+- Soporte en Sitio: primera nota/respuesta en sitio < 60 minutos desde la hora de recepción.
+- Evalúa si cumple con plantilla estándar ("Cumple", "Parcial" o "No Cumple"), ortografía y coherencia ("Cumple", "Con Observaciones" o "No Cumple") y evidencia adjunta ("Sí", "No" o "N/A").
+- Si un dato de fecha u hora no es visible en la captura, infiere la fecha de hoy (${new Date().toISOString().slice(0, 10)}) o una hora estimada razonable indicando en el hallazgo qué dato faltó en el pantallazo.
+- Además, GENERA en el campo "plantillaGenerada" la plantilla operativa estandarizada completa (en español, lista para copiar y pegar en la herramienta ITSM) adaptada al frente del caso (Mesa de Ayuda o Soporte en Sitio), rellenando los datos observados en el pantallazo y dejando marcados entre corchetes [COMPLETAR] los campos obligatorios que faltaron.
+${OFFICIAL_ROSTER_GUIDE}
+${frontHint ? `Sugerencia de frente del auditor: ${frontHint}` : ''}
+${auditorNotes ? `Notas adicionales del auditor: ${auditorNotes}` : ''}`;
+
+      const response = await generateWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: validMime,
+                data: cleanBase64,
+              },
+            },
+            { text: prompt },
+          ],
+        },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ticketId: { type: Type.STRING },
+              fechaAuditoria: { type: Type.STRING },
+              sitioRegional: { type: Type.STRING },
+              frente: { type: Type.STRING },
+              responsable: { type: Type.STRING },
+              horaRecepcion: { type: Type.STRING },
+              horaAtencion: { type: Type.STRING },
+              usoPlantilla: { type: Type.STRING },
+              ortografiaCoherencia: { type: Type.STRING },
+              evidenciaAdjunta: { type: Type.STRING },
+              estadoTicket: { type: Type.STRING },
+              hallazgoDetalle: { type: Type.STRING },
+              accionRecomendada: { type: Type.STRING },
+              resumenEvaluacion: { type: Type.STRING },
+              plantillaGenerada: { type: Type.STRING },
+            },
+            required: [
+              'ticketId',
+              'frente',
+              'usoPlantilla',
+              'ortografiaCoherencia',
+              'evidenciaAdjunta',
+              'estadoTicket',
+              'hallazgoDetalle',
+              'accionRecomendada',
+              'resumenEvaluacion',
+              'plantillaGenerada',
+            ],
+          },
+        },
+        })
+      );
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const ticket = normalizeEvaluatedTicket(parsed, 'screenshot_ai', 'SCR');
+
+      res.json({
+        ticket,
+        resumenEvaluacion: parsed.resumenEvaluacion || '',
+        plantillaGenerada: ticket.generatedTemplate || parsed.plantillaGenerada || '',
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(error, 'Error al evaluar el pantallazo.');
+      console.error('Error /api/audit/evaluate-screenshot:', error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 1b. Evaluar PDF consolidado con muestra aleatoria de múltiples casos (3 a 4+ pantallazos)
+  app.post('/api/audit/evaluate-pdf', async (req, res) => {
+    try {
+      const { pdfBase64, fileName, frontHint, auditorNotes } = req.body ?? {};
+      if (!pdfBase64 || typeof pdfBase64 !== 'string') {
+        res.status(400).json({ error: 'Debes adjuntar un archivo PDF en base64.' });
+        return;
+      }
+
+      const cleanBase64 = pdfBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      if (cleanBase64.length < 100) {
+        res.status(400).json({ error: 'El archivo PDF está vacío o corrupto.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const today = new Date().toISOString().slice(0, 10);
+
+      const prompt = `Eres un Auditor Senior de Calidad ITSM/ANS.
+El usuario consolidó en este archivo PDF (${fileName || 'muestra_casos.pdf'}) una muestra aleatoria de varios casos (típicamente 3 a 4 casos con pantallazos pegados).
+Analiza TODAS las páginas e imágenes del PDF, identifica cada caso/ticket por separado (en orden de aparición) y audita cada uno de forma independiente según las reglas ITSM/ANS:
+- Mesa de Ayuda: tiempo de escalamiento <= 15 minutos desde la hora de recepción.
+- Soporte en Sitio: primera nota/respuesta en sitio < 60 minutos desde la hora de recepción.
+- Uso de plantilla estándar ("Cumple", "Parcial" o "No Cumple").
+- Ortografía y coherencia ("Cumple", "Con Observaciones" o "No Cumple").
+- Evidencia adjunta ("Sí", "No" o "N/A") y estado del ticket ("Abierto", "En espera" o "Cerrado").
+- Si falta la fecha en algún pantallazo, usa ${today} e indícalo en el hallazgo del caso. Si falta una hora exacta, estima razonablemente según lo visible o deja constancia en "hallazgoDetalle".
+- Para CADA caso detectado, genera una "plantillaGenerada" completa y lista para copiar en la herramienta ITSM (adaptada a Mesa de Ayuda o Soporte en Sitio, con los datos del pantallazo y marcando [COMPLETAR] donde falte información obligatoria).
+- Redacta un "resumenMuestra" ejecutivo (3 a 5 líneas) consolidando los hallazgos de toda la muestra para revisión previa antes de presentar en comité.
+${OFFICIAL_ROSTER_GUIDE}
+${frontHint ? `Sugerencia general de frente del auditor: ${frontHint}` : ''}
+${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
+
+      const response = await generateWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: cleanBase64,
+                },
+              },
+              { text: prompt },
+            ],
+          },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                resumenMuestra: { type: Type.STRING },
+                cases: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      caseNumber: { type: Type.INTEGER },
+                      paginaReferencia: { type: Type.STRING },
+                      ticketId: { type: Type.STRING },
+                      fechaAuditoria: { type: Type.STRING },
+                      sitioRegional: { type: Type.STRING },
+                      frente: { type: Type.STRING },
+                      responsable: { type: Type.STRING },
+                      horaRecepcion: { type: Type.STRING },
+                      horaAtencion: { type: Type.STRING },
+                      usoPlantilla: { type: Type.STRING },
+                      ortografiaCoherencia: { type: Type.STRING },
+                      evidenciaAdjunta: { type: Type.STRING },
+                      estadoTicket: { type: Type.STRING },
+                      hallazgoDetalle: { type: Type.STRING },
+                      accionRecomendada: { type: Type.STRING },
+                      resumenEvaluacion: { type: Type.STRING },
+                      plantillaGenerada: { type: Type.STRING },
+                    },
+                    required: [
+                      'ticketId',
+                      'frente',
+                      'usoPlantilla',
+                      'ortografiaCoherencia',
+                      'evidenciaAdjunta',
+                      'estadoTicket',
+                      'hallazgoDetalle',
+                      'accionRecomendada',
+                      'resumenEvaluacion',
+                      'plantillaGenerada',
+                    ],
+                  },
+                },
+              },
+              required: ['resumenMuestra', 'cases'],
+            },
+          },
+        })
+      );
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
+
+      const cases = rawCases.map((item: Record<string, unknown>, idx: number) => {
+        const normalized = normalizeEvaluatedTicket(
+          item as Record<string, string>,
+          'screenshot_ai',
+          `PDF${idx + 1}`
+        );
+        return {
+          caseNumber:
+            typeof item.caseNumber === 'number' && item.caseNumber > 0
+              ? item.caseNumber
+              : idx + 1,
+          paginaReferencia:
+            typeof item.paginaReferencia === 'string' && item.paginaReferencia.trim()
+              ? item.paginaReferencia.trim()
+              : `Página ${idx + 1}`,
+          resumenEvaluacion:
+            typeof item.resumenEvaluacion === 'string'
+              ? item.resumenEvaluacion.trim()
+              : '',
+          plantillaGenerada:
+            normalized.generatedTemplate ||
+            (typeof item.plantillaGenerada === 'string'
+              ? item.plantillaGenerada
+              : ''),
+          ticket: normalized,
+        };
+      });
+
+      res.json({
+        resumenMuestra:
+          typeof parsed.resumenMuestra === 'string' && parsed.resumenMuestra.trim()
+            ? parsed.resumenMuestra.trim()
+            : `Muestra PDF evaluada: ${cases.length} casos detectados.`,
+        cases,
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(
+        error,
+        'Error al analizar el archivo PDF con la muestra de casos.'
+      );
+      console.error('Error /api/audit/evaluate-pdf:', error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 2. Ingerir informes operativos (texto, actas, logs o tablas) y alimentar tablero + planes
+  app.post('/api/audit/ingest-report', async (req, res) => {
+    try {
+      const { reportText, fileName } = req.body ?? {};
+      if (!reportText || typeof reportText !== 'string' || reportText.trim().length < 15) {
+        res.status(400).json({
+          error: 'El informe debe contener texto operativo suficiente para analizar.',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      const today = new Date().toISOString().slice(0, 10);
+
+      const prompt = `Eres un analista senior de calidad ITSM/ANS. Lee el siguiente informe operativo (puede ser un reporte semanal, bitácora de mesa de ayuda/soporte en sitio, correo de cierre o tabla exportada) y extrae:
+1. Todos los casos/tickets auditables mencionados, evaluando cumplimiento de tiempos (Mesa de Ayuda <= 15 min, Soporte en Sitio < 60 min), uso de plantilla, ortografía/coherencia, evidencia adjunta y estado.
+2. Si un caso tiene incumplimientos o hallazgos relevantes, incluye también acciones correctivas recomendadas en "actionPlans".
+3. Genera un "executiveSummary" conciso (3 a 5 líneas) listo para comité semanal.
+${OFFICIAL_ROSTER_GUIDE}
+Fecha de referencia por defecto si el informe no indica fecha: ${today}.
+Nombre del archivo/origen: ${fileName || 'Informe_Operativo'}
+
+CONTENIDO DEL INFORME:
+${reportText.slice(0, 30000)}`;
+
+      const response = await generateWithModelFallback((model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              executiveSummary: { type: Type.STRING },
+              tickets: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    ticketId: { type: Type.STRING },
+                    fechaAuditoria: { type: Type.STRING },
+                    sitioRegional: { type: Type.STRING },
+                    frente: { type: Type.STRING },
+                    responsable: { type: Type.STRING },
+                    horaRecepcion: { type: Type.STRING },
+                    horaAtencion: { type: Type.STRING },
+                    usoPlantilla: { type: Type.STRING },
+                    ortografiaCoherencia: { type: Type.STRING },
+                    evidenciaAdjunta: { type: Type.STRING },
+                    estadoTicket: { type: Type.STRING },
+                    hallazgoDetalle: { type: Type.STRING },
+                    accionRecomendada: { type: Type.STRING },
+                    plantillaGenerada: { type: Type.STRING },
+                  },
+                  required: ['ticketId', 'frente', 'responsable'],
+                },
+              },
+              actionPlans: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    frente: { type: Type.STRING },
+                    hallazgoAsociado: { type: Type.STRING },
+                    accionCorrectiva: { type: Type.STRING },
+                    responsable: { type: Type.STRING },
+                    fechaCompromiso: { type: Type.STRING },
+                  },
+                  required: ['frente', 'hallazgoAsociado', 'accionCorrectiva', 'responsable'],
+                },
+              },
+            },
+            required: ['executiveSummary', 'tickets', 'actionPlans'],
+          },
+        },
+      })
+      );
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const rawTickets = Array.isArray(parsed.tickets) ? parsed.tickets : [];
+      const rawPlans = Array.isArray(parsed.actionPlans) ? parsed.actionPlans : [];
+
+      const tickets = rawTickets.map((item: Record<string, string>, idx: number) =>
+        normalizeEvaluatedTicket(item, 'report_ai', `R${idx + 1}`)
+      );
+
+      const actionPlans: ActionPlan[] = rawPlans.map(
+        (p: Record<string, string>, idx: number) => {
+          const front: FrontType = (p.frente || '').toLowerCase().includes('sitio')
+            ? 'Soporte en Sitio'
+            : 'Mesa de Ayuda';
+          const commitment = /^\d{4}-\d{2}-\d{2}$/.test((p.fechaCompromiso || '').trim())
+            ? p.fechaCompromiso.trim()
+            : today;
+          return {
+            ID_Accion: `PA-${Date.now().toString(36).toUpperCase().slice(-4)}-${idx + 1}`,
+            Fecha_Creacion: today,
+            Semana_Periodo: getIsoWeekPeriod(today),
+            Frente: front,
+            Hallazgo_Asociado: (p.hallazgoAsociado || 'Hallazgo de informe').slice(0, 1000),
+            Accion_Correctiva: (p.accionCorrectiva || 'Aplicar retroalimentación operativa').slice(0, 1000),
+            Responsable: (p.responsable || 'Coordinador TI').slice(0, 120),
+            Fecha_Compromiso: commitment,
+            Estado_Accion: 'Pendiente',
+          };
+        }
+      );
+
+      res.json({
+        executiveSummary: parsed.executiveSummary || 'Informe procesado.',
+        tickets,
+        actionPlans,
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(error, 'Error al procesar el informe operativo.');
+      console.error('Error /api/audit/ingest-report:', error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

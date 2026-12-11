@@ -1,0 +1,6 @@
+{
+  "name": "Monitor de Calidad y ANS TI",
+  "description": "Dashboard Ejecutivo de Monitoreo de Calidad y ANS para operaciones de soporte técnico TI (Mesa de Ayuda N1 y Soporte en Sitio N2) con kit completo de despliegue Streamlit + Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
