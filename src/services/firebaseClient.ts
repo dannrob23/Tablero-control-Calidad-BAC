@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  onAuthStateChanged,
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
@@ -29,9 +30,19 @@ import type {
 } from '../utils/itsmAnalytics';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
+googleProvider.addScope('https://www.googleapis.com/auth/drive.file');
+
+let cachedSheetsAccessToken: string | null = null;
+onAuthStateChanged(auth, (currentUser) => {
+  if (!currentUser) {
+    cachedSheetsAccessToken = null;
+  }
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -98,10 +109,31 @@ async function testConnection(): Promise<void> {
 void testConnection();
 
 export async function signInWithGooglePopup() {
-  return signInWithPopup(auth, googleProvider);
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    cachedSheetsAccessToken = credential.accessToken;
+  }
+  return result;
+}
+
+export async function requestGoogleSheetsAccess(): Promise<string> {
+  googleProvider.setCustomParameters({ prompt: 'consent select_account' });
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error('No se obtuvo el permiso de Google Sheets. Intenta autorizar nuevamente.');
+  }
+  cachedSheetsAccessToken = credential.accessToken;
+  return credential.accessToken;
+}
+
+export function getSheetsAccessToken(): string | null {
+  return cachedSheetsAccessToken;
 }
 
 export async function signOutFirebase() {
+  cachedSheetsAccessToken = null;
   return signOut(auth);
 }
 

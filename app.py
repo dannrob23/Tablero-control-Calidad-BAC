@@ -336,23 +336,63 @@ def sanitizar_nomenclatura_frente(texto: Any) -> str:
 
 
 # ==============================================================================
-# 4. CAPA DE PERSISTENCIA EN GOOGLE SHEETS (GSPREAD + CACHE TTL=60s)
+# 4. CAPA DE PERSISTENCIA EN GOOGLE SHEETS (GSPREAD + CACHE TTL=60s + FALLBACK)
 # ==============================================================================
 
-@st.cache_resource(show_spinner=False)
+def extraer_spreadsheet_id(valor: Optional[str]) -> Optional[str]:
+    """Extrae el spreadsheet_id desde una URL completa de Google Sheets o un ID directo."""
+    if not valor:
+        return None
+    s = str(valor).strip()
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", s)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[a-zA-Z0-9-_]{20,}", s):
+        return s
+    return None
+
+
+def _obtener_credenciales_sa() -> Optional[Dict[str, Any]]:
+    """Obtiene la Cuenta de Servicio desde st.secrets o desde st.session_state."""
+    if "runtime_sa_info" in st.session_state and st.session_state["runtime_sa_info"]:
+        return dict(st.session_state["runtime_sa_info"])
+    try:
+        if "gcp_service_account" in st.secrets:
+            return dict(st.secrets["gcp_service_account"])
+    except Exception:
+        pass
+    return None
+
+
+def _obtener_spreadsheet_id_config() -> Optional[str]:
+    """Obtiene spreadsheet_id desde session_state o st.secrets (soporta URL o ID)."""
+    if st.session_state.get("runtime_sheet_ref"):
+        sid = extraer_spreadsheet_id(st.session_state["runtime_sheet_ref"])
+        if sid:
+            return sid
+    try:
+        gs_cfg = st.secrets.get("google_sheets", {})
+        if isinstance(gs_cfg, dict) or hasattr(gs_cfg, "get"):
+            return extraer_spreadsheet_id(
+                gs_cfg.get("spreadsheet_id") or gs_cfg.get("spreadsheet_url")
+            )
+    except Exception:
+        pass
+    return None
+
+
 def obtener_cliente_gspread() -> gspread.Client:
-    """Autentica con Google Sheets API usando st.secrets['gcp_service_account']."""
-    if "gcp_service_account" not in st.secrets:
+    """Autentica con Google Sheets API usando st.secrets o credenciales cargadas en sesión."""
+    sa_info = _obtener_credenciales_sa()
+    if not sa_info:
         raise KeyError(
-            "No se encontró la sección [gcp_service_account] en .streamlit/secrets.toml."
+            "No se encontró [gcp_service_account] en Secrets ni un JSON cargado en la barra lateral."
         )
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
-    creds = Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]), scopes=scopes
-    )
+    creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
     return gspread.authorize(creds)
 
 
@@ -373,32 +413,31 @@ def inicializar_hoja_si_vacia(
     return ws
 
 
-def obtener_spreadsheet() -> gspread.Spreadsheet:
-    """Abre BD_Monitoreo_Calidad y verifica sus dos pestañas obligatorias."""
+def obtener_spreadsheet(crear_si_no_existe: bool = True) -> gspread.Spreadsheet:
+    """Abre BD_Monitoreo_Calidad (o por ID/URL) y verifica sus dos pestañas obligatorias."""
     client = obtener_cliente_gspread()
-    spreadsheet_id = st.secrets.get("google_sheets", {}).get("spreadsheet_id")
+    spreadsheet_id = _obtener_spreadsheet_id_config()
     if spreadsheet_id:
         sh = client.open_by_key(spreadsheet_id)
     else:
-        sh = client.open(SPREADSHEET_NAME)
+        try:
+            sh = client.open(SPREADSHEET_NAME)
+        except SpreadsheetNotFound:
+            if not crear_si_no_existe:
+                raise
+            sh = client.create(SPREADSHEET_NAME)
     inicializar_hoja_si_vacia(sh, WS_AUDITORIA, COLUMNAS_AUDITORIA)
     inicializar_hoja_si_vacia(sh, WS_PLAN_ACCION, COLUMNAS_PLAN_ACCION)
     return sh
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def cargar_datos_sheets() -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Lee ambas pestañas desde Google Sheets con caché de 60 segundos
-    para evitar exceder las cuotas de lectura de la API.
-    """
-    sh = obtener_spreadsheet()
-    ws_aud = sh.worksheet(WS_AUDITORIA)
-    ws_plan = sh.worksheet(WS_PLAN_ACCION)
+def sheets_configurado() -> bool:
+    return _obtener_credenciales_sa() is not None
 
-    reg_aud = ws_aud.get_all_records()
-    reg_plan = ws_plan.get_all_records()
 
+def _normalizar_dataframes(
+    reg_aud: List[Dict[str, Any]], reg_plan: List[Dict[str, Any]]
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
     df_aud = pd.DataFrame(reg_aud).reindex(columns=COLUMNAS_AUDITORIA)
     df_plan = pd.DataFrame(reg_plan).reindex(columns=COLUMNAS_PLAN_ACCION)
 
@@ -422,28 +461,136 @@ def cargar_datos_sheets() -> Tuple[pd.DataFrame, pd.DataFrame]:
     return df_aud, df_plan
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def cargar_datos_sheets(_cache_key: str = "default") -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Lee ambas pestañas desde Google Sheets con caché de 60 segundos
+    para evitar exceder las cuotas de lectura de la API.
+    """
+    sh = obtener_spreadsheet(crear_si_no_existe=True)
+    ws_aud = sh.worksheet(WS_AUDITORIA)
+    ws_plan = sh.worksheet(WS_PLAN_ACCION)
+
+    reg_aud = ws_aud.get_all_records()
+    reg_plan = ws_plan.get_all_records()
+    return _normalizar_dataframes(reg_aud, reg_plan)
+
+
+def cargar_datos_sesion_local() -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Provee datos operativos de demostración y registros guardados en sesión mientras se conecta Sheets."""
+    if "local_aud" not in st.session_state:
+        hoy = date.today().isoformat()
+        sem = obtener_semana_iso(date.today())
+        st.session_state["local_aud"] = [
+            {
+                "ID_Registro": "AUD-DEMO-1",
+                "Fecha_Auditoria": hoy,
+                "Semana_Periodo": sem,
+                "Ticket_ID": "#31751",
+                "Sitio_Regional": "1547 - Nuevo Colón (Oriente)",
+                "Frente": "Mesa de Ayuda",
+                "Analista_MDA": "Juan Carlos Montoya Hernandez",
+                "Hora_Recepcion": "09:44",
+                "Hora_Escalamiento_MDA": "09:48",
+                "Minutos_Escalamiento": 4,
+                "Cumple_MDA_15m": True,
+                "Tecnico_Sitio": "N/A",
+                "Hora_Primera_Nota_Sitio": "",
+                "Minutos_Respuesta_Sitio": "",
+                "Cumple_Sitio_1h": "",
+                "Uso_Plantilla": "Cumple",
+                "Ortografia_Coherencia": "Cumple",
+                "Evidencia_Adjunta": "Sí",
+                "Estado_Ticket": "Cerrado",
+                "Puntaje_Calidad": 100,
+                "Hallazgo_Detalle": "Escalamiento óptimo en 4 min con plantilla completa.",
+                "Accion_Recomendada": "Mantener estándar operativo.",
+                "Plantilla_Generada": "",
+            },
+            {
+                "ID_Registro": "AUD-DEMO-2",
+                "Fecha_Auditoria": hoy,
+                "Semana_Periodo": sem,
+                "Ticket_ID": "#31331",
+                "Sitio_Regional": "9000 - Avianca (Dirección General)",
+                "Frente": "Soporte en Sitio",
+                "Analista_MDA": "N/A",
+                "Hora_Recepcion": "09:19",
+                "Hora_Escalamiento_MDA": "",
+                "Minutos_Escalamiento": "",
+                "Cumple_MDA_15m": "",
+                "Tecnico_Sitio": "Jesus Alfredo Jimenez",
+                "Hora_Primera_Nota_Sitio": "09:22",
+                "Minutos_Respuesta_Sitio": 3,
+                "Cumple_Sitio_1h": True,
+                "Uso_Plantilla": "Cumple",
+                "Ortografia_Coherencia": "Cumple",
+                "Evidencia_Adjunta": "Sí",
+                "Estado_Ticket": "En espera",
+                "Puntaje_Calidad": 100,
+                "Hallazgo_Detalle": "Respuesta inmediata en sitio (3 min) y agendamiento formal con soporte.",
+                "Accion_Recomendada": "Cerrar con acta al finalizar intervención.",
+                "Plantilla_Generada": "",
+            },
+        ]
+    if "local_plan" not in st.session_state:
+        hoy = date.today().isoformat()
+        sem = obtener_semana_iso(date.today())
+        st.session_state["local_plan"] = [
+            {
+                "ID_Accion": "PA-DEMO-1",
+                "Fecha_Creacion": hoy,
+                "Semana_Periodo": sem,
+                "Frente": "Mesa de Ayuda",
+                "Hallazgo_Asociado": "Priorización de cola de entrada en Dirección General",
+                "Accion_Correctiva": "Garantizar escalamiento <= 15 minutos desde la recepción del caso.",
+                "Responsable": "Coordinación Mesa de Ayuda",
+                "Fecha_Compromiso": (date.today() + timedelta(days=3)).isoformat(),
+                "Estado_Accion": "En Proceso",
+            }
+        ]
+    return _normalizar_dataframes(
+        st.session_state["local_aud"], st.session_state["local_plan"]
+    )
+
+
 def registrar_filas_auditoria(filas: List[Dict[str, Any]]) -> None:
-    """Agrega una o múltiples filas validadas a Auditoria_Tickets y limpia caché."""
+    """Agrega filas en Google Sheets (si está conectado) o en sesión local."""
+    if not filas:
+        return
+    if not sheets_configurado():
+        st.session_state.setdefault("local_aud", [])
+        st.session_state["local_aud"].extend(filas)
+        return
     sh = obtener_spreadsheet()
     ws = sh.worksheet(WS_AUDITORIA)
-    matriz = []
-    for fila in filas:
-        matriz.append([fila.get(col, "") for col in COLUMNAS_AUDITORIA])
+    matriz = [[fila.get(col, "") for col in COLUMNAS_AUDITORIA] for fila in filas]
     ws.append_rows(matriz, value_input_option="USER_ENTERED")
     cargar_datos_sheets.clear()
 
 
 def registrar_plan_accion(fila: Dict[str, Any]) -> None:
-    """Agrega un nuevo registro en Plan_Accion y limpia caché."""
+    """Agrega un plan de acción en Google Sheets o en sesión local."""
+    if not sheets_configurado():
+        st.session_state.setdefault("local_plan", [])
+        st.session_state["local_plan"].append(fila)
+        return
     sh = obtener_spreadsheet()
     ws = sh.worksheet(WS_PLAN_ACCION)
-    ws.append_row([fila.get(col, "") for col in COLUMNAS_PLAN_ACCION], value_input_option="USER_ENTERED")
+    ws.append_row(
+        [fila.get(col, "") for col in COLUMNAS_PLAN_ACCION],
+        value_input_option="USER_ENTERED",
+    )
     cargar_datos_sheets.clear()
 
 
 def registrar_planes_accion_lote(filas: List[Dict[str, Any]]) -> None:
-    """Agrega múltiples planes de acción en Plan_Accion y limpia caché."""
+    """Agrega múltiples planes de acción en Google Sheets o en sesión local."""
     if not filas:
+        return
+    if not sheets_configurado():
+        st.session_state.setdefault("local_plan", [])
+        st.session_state["local_plan"].extend(filas)
         return
     sh = obtener_spreadsheet()
     ws = sh.worksheet(WS_PLAN_ACCION)
@@ -569,6 +716,15 @@ def actualizar_celda_por_id(
     nombre_hoja: str, col_id: str, valor_id: str, actualizaciones: Dict[str, Any]
 ) -> bool:
     """Actualiza columnas específicas de un registro por su ID único."""
+    if not sheets_configurado():
+        clave_local = "local_plan" if nombre_hoja == WS_PLAN_ACCION else "local_aud"
+        filas_local = st.session_state.get(clave_local, [])
+        actualizado = False
+        for fila in filas_local:
+            if str(fila.get(col_id, "")) == str(valor_id):
+                fila.update(actualizaciones)
+                actualizado = True
+        return actualizado
     sh = obtener_spreadsheet()
     ws = sh.worksheet(nombre_hoja)
     encabezados = ws.row_values(1)
@@ -1210,9 +1366,9 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                             "Evidencia_Adjunta": ev,
                             "Estado_Ticket": et,
                             "Puntaje_Calidad": sc,
-                            "Hallazgo_Detalle": str(item.get("hallazgoDetalle") or ""),
-                            "Accion_Recomendada": str(item.get("accionRecomendada") or ""),
-                            "Plantilla_Generada": str(item.get("plantillaGenerada") or ""),
+                            "Hallazgo_Detalle": sanitizar_nomenclatura_frente(item.get("hallazgoDetalle") or ""),
+                            "Accion_Recomendada": sanitizar_nomenclatura_frente(item.get("accionRecomendada") or ""),
+                            "Plantilla_Generada": sanitizar_nomenclatura_frente(item.get("plantillaGenerada") or ""),
                         })
                     planes_inf: List[Dict[str, Any]] = []
                     for pl in ext.get("actionPlans", []):
@@ -1221,8 +1377,8 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                             "Fecha_Creacion": date.today().isoformat(),
                             "Semana_Periodo": obtener_semana_iso(date.today()),
                             "Frente": "Soporte en Sitio" if "sitio" in str(pl.get("frente", "")).lower() else "Mesa de Ayuda",
-                            "Hallazgo_Asociado": str(pl.get("hallazgoAsociado") or "Hallazgo de informe"),
-                            "Accion_Correctiva": str(pl.get("accionCorrectiva") or "Seguimiento correctivo"),
+                            "Hallazgo_Asociado": sanitizar_nomenclatura_frente(pl.get("hallazgoAsociado") or "Hallazgo de informe"),
+                            "Accion_Correctiva": sanitizar_nomenclatura_frente(pl.get("accionCorrectiva") or "Seguimiento correctivo"),
                             "Responsable": str(pl.get("responsable") or "Coordinador TI"),
                             "Fecha_Compromiso": str(pl.get("fechaCompromiso") or (date.today() + timedelta(days=7)).isoformat())[:10],
                             "Estado_Accion": "Pendiente",
@@ -1231,8 +1387,9 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                         registrar_filas_auditoria(filas_inf)
                     if planes_inf:
                         registrar_planes_accion_lote(planes_inf)
-                    st.success(f"Informe incorporado: {len(filas_inf)} tickets y {len(planes_inf)} planes guardados en Google Sheets.")
-                    st.info(ext.get("executiveSummary", ""))
+                    destino = "Google Sheets" if sheets_configurado() else "sesión actual (lista para migrar a Google Sheets)"
+                    st.success(f"Informe incorporado: {len(filas_inf)} tickets y {len(planes_inf)} planes guardados en {destino}.")
+                    st.info(sanitizar_nomenclatura_frente(ext.get("executiveSummary", "")))
                 except Exception as exc:
                     st.error(f"Error al procesar el informe: {exc}")
 
@@ -1939,6 +2096,50 @@ def vista_matriz_y_reportes(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> None
 # 7. ORQUESTADOR PRINCIPAL
 # ==============================================================================
 
+def _render_conector_google_sheets_sidebar() -> None:
+    """Permite conectar Service Account JSON y URL/ID de BD_Monitoreo_Calidad desde Streamlit."""
+    with st.sidebar.expander("Persistencia Google Sheets", expanded=not sheets_configurado()):
+        sa_file = st.file_uploader(
+            "Subir clave Service Account (.json)",
+            type=["json"],
+            key="sa_json_uploader",
+        )
+        if sa_file is not None:
+            try:
+                parsed = json.loads(sa_file.getvalue().decode("utf-8"))
+                if "client_email" in parsed and "private_key" in parsed:
+                    st.session_state["runtime_sa_info"] = parsed
+                    cargar_datos_sheets.clear()
+                    st.success(f"Cuenta cargada: {parsed['client_email']}")
+                else:
+                    st.error("El JSON no corresponde a una Cuenta de Servicio válida.")
+            except Exception as exc:
+                st.error(f"JSON inválido: {exc}")
+
+        sheet_ref = st.text_input(
+            "URL o ID de BD_Monitoreo_Calidad (opcional)",
+            value=st.session_state.get("runtime_sheet_ref", ""),
+            placeholder="https://docs.google.com/spreadsheets/d/...",
+            key="runtime_sheet_ref_input",
+        )
+        if sheet_ref != st.session_state.get("runtime_sheet_ref", ""):
+            st.session_state["runtime_sheet_ref"] = sheet_ref
+            cargar_datos_sheets.clear()
+
+        sa_actual = _obtener_credenciales_sa()
+        if sa_actual:
+            st.caption(f"Service Account: `{sa_actual.get('client_email', '')}`")
+            if st.session_state.get("local_aud") and st.button(
+                "Migrar datos de sesión a Sheets", key="btn_migrate_sheets"
+            ):
+                registrar_filas_auditoria(st.session_state.get("local_aud", []))
+                registrar_planes_accion_lote(st.session_state.get("local_plan", []))
+                st.session_state.pop("local_aud", None)
+                st.session_state.pop("local_plan", None)
+                st.success("Datos migrados a Google Sheets.")
+                st.rerun()
+
+
 def main() -> None:
     aplicar_estilos_corporativos()
 
@@ -1963,27 +2164,38 @@ def main() -> None:
         cargar_datos_sheets.clear()
         st.rerun()
 
-    try:
-        with st.spinner("Sincronizando con Google Sheets (BD_Monitoreo_Calidad)..."):
-            df_aud, df_plan = cargar_datos_sheets()
-    except KeyError as exc:
-        st.error(f"Configuración incompleta de secretos: {exc}")
-        st.info("Verifica el archivo .streamlit/secrets.toml en Streamlit Community Cloud.")
-        st.stop()
-    except SpreadsheetNotFound:
-        st.error(
-            f"No se encontró la hoja de cálculo '{SPREADSHEET_NAME}' en Google Drive."
-        )
-        st.info(
-            "Asegúrate de haber compartido la hoja de cálculo con el client_email de tu Service Account con permisos de Editor."
-        )
-        st.stop()
-    except APIError as exc:
-        st.error(f"Error de API de Google Sheets (cuota o permisos): {exc}")
-        st.stop()
-    except Exception as exc:
-        st.error(f"Error inesperado al conectar con Google Sheets: {exc}")
-        st.stop()
+    _render_conector_google_sheets_sidebar()
+
+    sheets_error: Optional[str] = None
+    conectado_sheets = False
+    df_aud, df_plan = pd.DataFrame(columns=COLUMNAS_AUDITORIA), pd.DataFrame(columns=COLUMNAS_PLAN_ACCION)
+
+    if sheets_configurado():
+        try:
+            cache_sig = f"{(_obtener_credenciales_sa() or {}).get('client_email', '')}:{_obtener_spreadsheet_id_config() or SPREADSHEET_NAME}"
+            with st.spinner("Sincronizando con Google Sheets (BD_Monitoreo_Calidad)..."):
+                df_aud, df_plan = cargar_datos_sheets(cache_sig)
+            conectado_sheets = True
+            st.sidebar.success("Google Sheets conectado")
+        except SpreadsheetNotFound:
+            sheets_error = (
+                f"No se encontró la hoja '{SPREADSHEET_NAME}'. Compártela con tu Service Account como Editor o pega su URL/ID en la barra lateral."
+            )
+        except APIError as exc:
+            sheets_error = f"Error de API de Google Sheets (permisos o cuota): {exc}"
+        except Exception as exc:
+            sheets_error = f"No se pudo sincronizar Google Sheets: {exc}"
+    else:
+        st.sidebar.warning("Modo sesión local (sin Google Sheets)")
+
+    if not conectado_sheets:
+        df_aud, df_plan = cargar_datos_sesion_local()
+        if sheets_error:
+            st.warning(f"⚠️ {sheets_error} — Trabajando temporalmente en modo sesión local.")
+        else:
+            st.info(
+                "💡 **Persistencia en Google Sheets:** Sube tu archivo `.json` de Cuenta de Servicio en **Persistencia Google Sheets** (barra lateral izquierda) o configura `[gcp_service_account]` en **App Settings > Secrets** para guardar todo directamente en `BD_Monitoreo_Calidad`."
+            )
 
     df_filtrado, df_prev = aplicar_filtros_globales(df_aud)
 

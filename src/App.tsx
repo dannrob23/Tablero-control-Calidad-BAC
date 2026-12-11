@@ -15,7 +15,9 @@ import {
 } from './utils/itsmAnalytics';
 import {
   auth,
+  getSheetsAccessToken,
   isAdminEmail,
+  requestGoogleSheetsAccess,
   saveActionPlansToFirestore,
   saveIngestedReportToFirestore,
   saveTicketsToFirestore,
@@ -27,6 +29,12 @@ import {
   updateActionStatusInFirestore,
   updateTicketStatusInFirestore,
 } from './services/firebaseClient';
+import {
+  findOrCreateBdMonitoreoSpreadsheet,
+  readDataFromGoogleSheet,
+  syncDataToGoogleSheet,
+  type LinkedGoogleSheet,
+} from './services/googleSheetsClient';
 import { Sidebar, type ActiveTab } from './components/Sidebar';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
 import { RankingsView } from './components/RankingsView';
@@ -37,6 +45,7 @@ import { StreamlitKitView } from './components/StreamlitKitView';
 const STORAGE_TICKETS_KEY = 'itsm_quality_tickets_v2';
 const STORAGE_PLANS_KEY = 'itsm_quality_plans_v2';
 const STORAGE_REPORTS_KEY = 'itsm_quality_reports_v2';
+const STORAGE_GSHEET_KEY = 'itsm_gsheet_config_v1';
 
 const TAB_TITLES: Record<ActiveTab, string> = {
   dashboard: 'Tablero Ejecutivo (KPIs e Histórico)',
@@ -97,6 +106,22 @@ export default function App() {
   const [cloudPlans, setCloudPlans] = useState<ActionPlan[]>([]);
   const [cloudReports, setCloudReports] = useState<IngestedReport[]>([]);
   const [cloudError, setCloudError] = useState<string | null>(null);
+
+  const [linkedSheet, setLinkedSheet] = useState<LinkedGoogleSheet | null>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_GSHEET_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.spreadsheetId && parsed?.spreadsheetUrl) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetNotice, setSheetNotice] = useState<string | null>(null);
+  const [confirmSheetSyncOpen, setConfirmSheetSyncOpen] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -259,6 +284,121 @@ export default function App() {
     await signOutFirebase();
   };
 
+  const ensureSheetsToken = async (): Promise<string> => {
+    const existing = getSheetsAccessToken();
+    if (existing) return existing;
+    return requestGoogleSheetsAccess();
+  };
+
+  const persistLinkedSheet = (next: LinkedGoogleSheet | null) => {
+    setLinkedSheet(next);
+    try {
+      if (next) localStorage.setItem(STORAGE_GSHEET_KEY, JSON.stringify(next));
+      else localStorage.removeItem(STORAGE_GSHEET_KEY);
+    } catch {
+      // ignore storage quota
+    }
+  };
+
+  const handleConnectOrCreateSheet = async (preferredIdOrUrl?: string) => {
+    setSheetBusy(true);
+    setCloudError(null);
+    setSheetNotice(null);
+    try {
+      const token = await ensureSheetsToken();
+      const res = await findOrCreateBdMonitoreoSpreadsheet(token, preferredIdOrUrl);
+      const sheetRef: LinkedGoogleSheet = {
+        spreadsheetId: res.spreadsheetId,
+        spreadsheetUrl: res.spreadsheetUrl,
+        title: res.title,
+      };
+      persistLinkedSheet(sheetRef);
+      if (res.created) {
+        const synced = await syncDataToGoogleSheet(
+          token,
+          res.spreadsheetId,
+          tickets,
+          actionPlans
+        );
+        setSheetNotice(
+          `Hoja '${res.title}' creada en tu Google Drive y sincronizada con ${synced.ticketsSynced} tickets y ${synced.plansSynced} planes de acción.`
+        );
+      } else {
+        setSheetNotice(
+          `Hoja '${res.title}' vinculada correctamente (pestañas Auditoria_Tickets y Plan_Accion verificadas).`
+        );
+      }
+    } catch (err) {
+      setCloudError(
+        err instanceof Error ? err.message : 'No se pudo conectar con Google Sheets.'
+      );
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
+  const handleRequestSyncToSheet = () => {
+    if (!linkedSheet) {
+      void handleConnectOrCreateSheet();
+      return;
+    }
+    setConfirmSheetSyncOpen(true);
+  };
+
+  const handleConfirmSyncToSheet = async () => {
+    if (!linkedSheet) return;
+    setConfirmSheetSyncOpen(false);
+    setSheetBusy(true);
+    setCloudError(null);
+    setSheetNotice(null);
+    try {
+      const token = await ensureSheetsToken();
+      const synced = await syncDataToGoogleSheet(
+        token,
+        linkedSheet.spreadsheetId,
+        tickets,
+        actionPlans
+      );
+      setSheetNotice(
+        `Sincronización completada en '${linkedSheet.title}': ${synced.ticketsSynced} tickets y ${synced.plansSynced} planes guardados en Google Sheets.`
+      );
+    } catch (err) {
+      setCloudError(
+        err instanceof Error ? err.message : 'Error al sincronizar con Google Sheets.'
+      );
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
+  const handlePullFromSheet = async () => {
+    if (!linkedSheet) return;
+    setSheetBusy(true);
+    setCloudError(null);
+    setSheetNotice(null);
+    try {
+      const token = await ensureSheetsToken();
+      const remote = await readDataFromGoogleSheet(token, linkedSheet.spreadsheetId);
+      if (remote.tickets.length > 0) {
+        if (user) await saveTicketsToFirestore(user.uid, remote.tickets);
+        else setLocalTickets(remote.tickets);
+      }
+      if (remote.actionPlans.length > 0) {
+        if (user) await saveActionPlansToFirestore(user.uid, remote.actionPlans);
+        else setLocalPlans(remote.actionPlans);
+      }
+      setSheetNotice(
+        `Lectura desde '${linkedSheet.title}' completada: ${remote.tickets.length} tickets y ${remote.actionPlans.length} planes importados.`
+      );
+    } catch (err) {
+      setCloudError(
+        err instanceof Error ? err.message : 'No se pudieron leer los datos de Google Sheets.'
+      );
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
   const handleSeedCloudDemo = async () => {
     if (!user) return;
     const demoTickets = INITIAL_AUDIT_TICKETS.slice(0, 6).map((t) => ({
@@ -349,9 +489,13 @@ export default function App() {
         }
         authReady={authReady}
         cloudEmpty={Boolean(user && cloudTickets.length === 0)}
+        linkedSheet={linkedSheet}
+        sheetBusy={sheetBusy}
         onSignInGoogle={handleSignInGoogle}
         onSignOutGoogle={handleSignOutGoogle}
         onSeedCloudDemo={handleSeedCloudDemo}
+        onConnectGoogleSheet={() => void handleConnectOrCreateSheet()}
+        onRequestSyncSheets={handleRequestSyncToSheet}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -431,9 +575,61 @@ export default function App() {
               isAdminUser={isAdminUser}
             />
           )}
-          {activeTab === 'streamlit' && <StreamlitKitView />}
+          {activeTab === 'streamlit' && (
+            <StreamlitKitView
+              linkedSheet={linkedSheet}
+              sheetBusy={sheetBusy}
+              sheetNotice={sheetNotice}
+              ticketsCount={tickets.length}
+              plansCount={actionPlans.length}
+              onConnectOrCreateSheet={handleConnectOrCreateSheet}
+              onRequestSyncToSheet={handleRequestSyncToSheet}
+              onPullFromSheet={handlePullFromSheet}
+            />
+          )}
         </main>
       </div>
+
+      {confirmSheetSyncOpen && linkedSheet && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-sheet-sync-title"
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 print:hidden"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+            <h3
+              id="confirm-sheet-sync-title"
+              className="font-display text-base font-semibold text-[#0f2942]"
+            >
+              Confirmar actualización en Google Sheets
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Se actualizarán las pestañas <span className="font-mono font-semibold">Auditoria_Tickets</span> y{' '}
+              <span className="font-mono font-semibold">Plan_Accion</span> de la hoja{' '}
+              <span className="font-semibold text-slate-900">{linkedSheet.title}</span> con{' '}
+              <span className="font-semibold">{tickets.length} tickets</span> y{' '}
+              <span className="font-semibold">{actionPlans.length} planes de acción</span>.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmSheetSyncOpen(false)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmSyncToSheet()}
+                className="px-3.5 py-2 rounded-lg bg-[#1d4ed8] text-white text-xs font-medium hover:bg-[#1e3a8a]"
+              >
+                Confirmar y Guardar en Sheets
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
