@@ -703,18 +703,116 @@ def registrar_planes_accion_lote(filas: List[Dict[str, Any]]) -> None:
     st.session_state["local_plan"].extend(filas)
 
 
+def _limpiar_secreto(valor: Any) -> Optional[str]:
+    if not valor:
+        return None
+    s = str(valor).strip().strip('"').strip("'").strip()
+    if not s or s.startswith("PEGA_AQUI") or s.startswith("TU_CLAVE") or s.startswith("TU_TOKEN"):
+        return None
+    return s
+
+
+def _obtener_gemini_key() -> Optional[str]:
+    try:
+        return _limpiar_secreto(st.secrets.get("GEMINI_API_KEY"))
+    except Exception:
+        return None
+
+
+def _obtener_deepseek_key() -> Optional[str]:
+    try:
+        key = _limpiar_secreto(st.secrets.get("DEEPSEEK_API_KEY"))
+        if key:
+            return key
+        ds_sec = st.secrets.get("deepseek")
+        if ds_sec and (isinstance(ds_sec, dict) or hasattr(ds_sec, "get")):
+            return _limpiar_secreto(ds_sec.get("api_key") or ds_sec.get("DEEPSEEK_API_KEY"))
+    except Exception:
+        pass
+    return None
+
+
+def _preferir_deepseek() -> bool:
+    try:
+        prov = str(st.secrets.get("AI_PROVIDER") or "").strip().lower()
+        if prov == "deepseek":
+            return bool(_obtener_deepseek_key())
+        if prov == "gemini":
+            return False
+    except Exception:
+        pass
+    return bool(_obtener_deepseek_key()) and not bool(_obtener_gemini_key())
+
+
 def obtener_cliente_gemini() -> genai.Client:
     """Inicializa el cliente de Gemini usando GEMINI_API_KEY de st.secrets."""
-    api_key = st.secrets.get("GEMINI_API_KEY")
+    api_key = _obtener_gemini_key()
     if not api_key:
-        raise KeyError("Agrega GEMINI_API_KEY en .streamlit/secrets.toml para usar evaluación IA.")
+        raise KeyError("Agrega DEEPSEEK_API_KEY o GEMINI_API_KEY en Settings → Secrets para usar evaluación IA.")
     return genai.Client(api_key=api_key)
+
+
+def _llamar_deepseek_json(prompt: str, system_prompt: str = "") -> Dict[str, Any]:
+    """Llama a la API de DeepSeek (OpenAI-compatible) forzando salida JSON."""
+    api_key = _obtener_deepseek_key()
+    if not api_key:
+        raise KeyError("Agrega DEEPSEEK_API_KEY en Settings → Secrets para usar DeepSeek.")
+    base_url = "https://api.deepseek.com/chat/completions"
+    modelo = "deepseek-chat"
+    try:
+        base_url = str(st.secrets.get("DEEPSEEK_BASE_URL") or base_url).strip()
+        modelo = str(st.secrets.get("DEEPSEEK_MODEL") or modelo).strip()
+    except Exception:
+        pass
+
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
+    resp = requests.post(
+        base_url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": modelo,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+            "temperature": 0.1,
+        },
+        timeout=60,
+    )
+    if resp.status_code == 401:
+        raise RuntimeError("DEEPSEEK_API_KEY inválida o expirada (401 Unauthorized). Verifica tu clave en Settings → Secrets.")
+    resp.raise_for_status()
+    data = resp.json()
+    contenido = data["choices"][0]["message"]["content"]
+    return json.loads(contenido.strip())
+
+
+def _extraer_texto_pdf(pdf_bytes: bytes) -> str:
+    """Extrae texto seleccionable de un PDF usando pypdf."""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    paginas = []
+    for idx, page in enumerate(reader.pages, start=1):
+        txt = (page.extract_text() or "").strip()
+        if txt:
+            paginas.append(f"--- Página {idx} ---\n{txt}")
+    return "\n\n".join(paginas)
 
 
 def evaluar_pantallazo_gemini(
     imagen_bytes: bytes, frente_sugerido: str = "", notas_auditor: str = ""
 ) -> Dict[str, Any]:
-    """Evalúa un pantallazo de ticket con Gemini y genera la plantilla ITSM estandarizada."""
+    """Evalúa un pantallazo de ticket con Gemini Vision y genera la plantilla ITSM estandarizada."""
+    if not _obtener_gemini_key() and _obtener_deepseek_key():
+        raise RuntimeError(
+            "La API de DeepSeek solo procesa texto (no imágenes PNG/JPG). Usa un PDF con texto, la pestaña 'Alimentar desde Informe', o agrega también GEMINI_API_KEY en Secrets para leer pantallazos."
+        )
     client = obtener_cliente_gemini()
     img = Image.open(io.BytesIO(imagen_bytes))
     prompt = f"""Analiza este pantallazo de un caso de soporte técnico TI (Mesa de Ayuda o Soporte en Sitio).
@@ -749,9 +847,7 @@ hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada."""
 def evaluar_pdf_casos_gemini(
     pdf_bytes: bytes, nombre_archivo: str = "muestra.pdf", frente_sugerido: str = "", notas_auditor: str = ""
 ) -> Dict[str, Any]:
-    """Evalúa un PDF consolidado con 3-4+ pantallazos de casos y devuelve hallazgos y plantillas para revisión."""
-    client = obtener_cliente_gemini()
-    pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
+    """Evalúa un PDF consolidado (con Gemini multimodal o DeepSeek sobre texto extraído)."""
     prompt = f"""Eres un Auditor Senior de Calidad ITSM/ANS.
 El usuario consolidó en el PDF ({nombre_archivo}) una muestra aleatoria de varios casos (típicamente 3 a 4 casos).
 Analiza todas las páginas, separa cada caso/ticket y audita cada uno independientemente:
@@ -764,6 +860,21 @@ Analiza todas las páginas, separa cada caso/ticket y audita cada uno independie
 Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia,
 ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
 ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada)."""
+
+    if _obtener_deepseek_key() and (_preferir_deepseek() or not _obtener_gemini_key()):
+        texto_pdf = _extraer_texto_pdf(pdf_bytes)
+        if len(texto_pdf.strip()) >= 40:
+            return _llamar_deepseek_json(
+                f"{prompt}\n\nCONTENIDO EXTRAÍDO DEL PDF:\n{texto_pdf[:28000]}",
+                "Eres un Auditor Senior de Calidad ITSM/ANS. Devuelve estrictamente un JSON válido.",
+            )
+        if not _obtener_gemini_key():
+            raise RuntimeError(
+                "Este PDF contiene solo imágenes/pantallazos sin texto seleccionable. La API de DeepSeek solo analiza texto; sube un PDF con texto, pega los casos en 'Alimentar desde Informe', o agrega GEMINI_API_KEY en Secrets."
+            )
+
+    client = obtener_cliente_gemini()
+    pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
     resp = None
     last_err: Optional[Exception] = None
     for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
@@ -784,8 +895,7 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
 
 
 def extraer_informe_gemini(texto_informe: str, nombre_archivo: str) -> Dict[str, Any]:
-    """Extrae tickets auditables, planes de acción y resumen ejecutivo desde un informe operativo."""
-    client = obtener_cliente_gemini()
+    """Extrae tickets auditables, planes de acción y resumen ejecutivo usando DeepSeek o Gemini."""
     prompt = f"""Analiza el siguiente informe operativo TI ({nombre_archivo}) y extrae los tickets auditables
 (evaluando tiempos Mesa de Ayuda <= 15 min / Soporte en Sitio < 60 min, plantilla, ortografía, evidencia, estado) y planes de acción.
 Fecha por defecto si falta: {date.today().isoformat()}.
@@ -797,6 +907,14 @@ hallazgoAsociado, accionCorrectiva, responsable, fechaCompromiso).
 
 INFORME:
 {texto_informe[:28000]}"""
+
+    if _obtener_deepseek_key() and (not _obtener_gemini_key() or _preferir_deepseek()):
+        return _llamar_deepseek_json(
+            prompt,
+            "Eres un analista senior de calidad ITSM/ANS. Devuelve estrictamente un JSON válido.",
+        )
+
+    client = obtener_cliente_gemini()
     resp = None
     last_err: Optional[Exception] = None
     for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
@@ -1283,7 +1401,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
             )
             if st.button(btn_txt, type="primary", key="btn_eval_shot"):
                 try:
-                    with st.spinner("Analizando muestra con Gemini..."):
+                    with st.spinner("Analizando muestra con IA..."):
                         if es_pdf:
                             ev_pdf = evaluar_pdf_casos_gemini(
                                 img_file.getvalue(),

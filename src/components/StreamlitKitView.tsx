@@ -46,7 +46,7 @@ const KIT_FILES: {
     title: 'secrets.toml',
     filename: 'secrets.toml',
     description:
-      'Plantilla de solo 4 líneas para configurar GEMINI_API_KEY y GITHUB_TOKEN en Streamlit Cloud (App Settings > Secrets).',
+      'Plantilla lista para pegar DEEPSEEK_API_KEY (o GEMINI_API_KEY) y GITHUB_TOKEN en Streamlit Cloud (App Settings > Secrets).',
     content: secretsTomlRaw,
   },
   {
@@ -59,7 +59,7 @@ const KIT_FILES: {
   },
 ];
 
-const GITHUB_SECRETS_TEMPLATE = `GEMINI_API_KEY = "TU_CLAVE_DE_GEMINI"
+const GITHUB_SECRETS_TEMPLATE = `DEEPSEEK_API_KEY = "PEGA_AQUI_TU_DEEPSEEK_API_KEY"
 GITHUB_TOKEN = "TU_TOKEN_CLASSIC_DE_GITHUB"
 GITHUB_REPO = "dannrob23/Tablero-control-Calidad-BAC"
 GITHUB_BRANCH = "main"`;

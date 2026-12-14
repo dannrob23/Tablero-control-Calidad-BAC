@@ -9,13 +9,13 @@ Ya no necesitas configurar Google Cloud Console ni descargar archivos JSON. Toda
 
 ## 2. Pegar los Secrets en Streamlit Community Cloud
 1. Entra a tu app en Streamlit (`share.streamlit.io`), abre **Gestionar la aplicación** (abajo a la derecha) → **Settings → Secrets**.
-2. Pega estas 4 líneas reemplazando tus claves:
+2. Pega estas líneas reemplazando tus claves (`DEEPSEEK_API_KEY` para informes/PDFs de texto; opcionalmente `GEMINI_API_KEY` si además subirás pantallazos PNG/JPG):
    ```toml
-   GEMINI_API_KEY = "TU_CLAVE_DE_GEMINI"
+   DEEPSEEK_API_KEY = "PEGA_AQUI_TU_DEEPSEEK_API_KEY"
    GITHUB_TOKEN = "TU_TOKEN_DE_GITHUB"
    GITHUB_REPO = "dannrob23/Tablero-control-Calidad-BAC"
    GITHUB_BRANCH = "main"
    ```
 3. Haz clic en **Save** y luego en **Reboot app**.
 
-¡Listo! Cada auditoría de PDF, pantallazo, carga masiva o actualización de plan de acción se guardará automáticamente como un commit en `data/auditoria_tickets.csv` y `data/plan_accion.csv` dentro de tu repositorio de GitHub.
+¡Listo! Cada auditoría de PDF, informe, carga masiva o actualización de plan de acción se guardará automáticamente como un commit en `data/auditoria_tickets.csv` y `data/plan_accion.csv` dentro de tu repositorio de GitHub.

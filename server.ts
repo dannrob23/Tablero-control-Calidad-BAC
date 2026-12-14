@@ -333,7 +333,12 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         return;
       }
 
-      const ai = getGeminiClient();
+      const deepseekKey = (process.env.DEEPSEEK_API_KEY || '').trim();
+      const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+      const useDeepseek =
+        Boolean(deepseekKey) &&
+        (!geminiKey || (process.env.AI_PROVIDER || '').toLowerCase() === 'deepseek');
+
       const today = new Date().toISOString().slice(0, 10);
 
       const prompt = `Eres un analista senior de calidad ITSM/ANS. Lee el siguiente informe operativo (puede ser un reporte semanal, bitácora de mesa de ayuda/soporte en sitio, correo de cierre o tabla exportada) y extrae:
@@ -347,61 +352,93 @@ Nombre del archivo/origen: ${fileName || 'Informe_Operativo'}
 CONTENIDO DEL INFORME:
 ${reportText.slice(0, 30000)}`;
 
-      const response = await generateWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              executiveSummary: { type: Type.STRING },
-              tickets: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    ticketId: { type: Type.STRING },
-                    fechaAuditoria: { type: Type.STRING },
-                    sitioRegional: { type: Type.STRING },
-                    frente: { type: Type.STRING },
-                    responsable: { type: Type.STRING },
-                    horaRecepcion: { type: Type.STRING },
-                    horaAtencion: { type: Type.STRING },
-                    usoPlantilla: { type: Type.STRING },
-                    ortografiaCoherencia: { type: Type.STRING },
-                    evidenciaAdjunta: { type: Type.STRING },
-                    estadoTicket: { type: Type.STRING },
-                    hallazgoDetalle: { type: Type.STRING },
-                    accionRecomendada: { type: Type.STRING },
-                    plantillaGenerada: { type: Type.STRING },
-                  },
-                  required: ['ticketId', 'frente', 'responsable'],
-                },
+      let parsed: Record<string, unknown>;
+      if (useDeepseek) {
+        const dsPrompt = `${prompt}\n\nResponde SOLO en JSON válido con las claves: executiveSummary (string), tickets (lista de objetos con ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla, ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, plantillaGenerada) y actionPlans (lista con frente, hallazgoAsociado, accionCorrectiva, responsable, fechaCompromiso).`;
+        const dsRes = await fetch('https://api.deepseek.com/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${deepseekKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: (process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim(),
+            messages: [
+              {
+                role: 'system',
+                content: 'Eres un analista senior de calidad ITSM/ANS. Devuelve estrictamente un JSON válido.',
               },
-              actionPlans: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    frente: { type: Type.STRING },
-                    hallazgoAsociado: { type: Type.STRING },
-                    accionCorrectiva: { type: Type.STRING },
-                    responsable: { type: Type.STRING },
-                    fechaCompromiso: { type: Type.STRING },
+              { role: 'user', content: dsPrompt },
+            ],
+            response_format: { type: 'json_object' },
+            temperature: 0.1,
+          }),
+        });
+        if (!dsRes.ok) {
+          const errText = await dsRes.text();
+          throw new Error(`Error DeepSeek API (${dsRes.status}): ${errText.slice(0, 180)}`);
+        }
+        const dsJson = (await dsRes.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        parsed = JSON.parse((dsJson.choices?.[0]?.message?.content ?? '{}').trim());
+      } else {
+        const ai = getGeminiClient();
+        const response = await generateWithModelFallback((model) =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  executiveSummary: { type: Type.STRING },
+                  tickets: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        ticketId: { type: Type.STRING },
+                        fechaAuditoria: { type: Type.STRING },
+                        sitioRegional: { type: Type.STRING },
+                        frente: { type: Type.STRING },
+                        responsable: { type: Type.STRING },
+                        horaRecepcion: { type: Type.STRING },
+                        horaAtencion: { type: Type.STRING },
+                        usoPlantilla: { type: Type.STRING },
+                        ortografiaCoherencia: { type: Type.STRING },
+                        evidenciaAdjunta: { type: Type.STRING },
+                        estadoTicket: { type: Type.STRING },
+                        hallazgoDetalle: { type: Type.STRING },
+                        accionRecomendada: { type: Type.STRING },
+                        plantillaGenerada: { type: Type.STRING },
+                      },
+                      required: ['ticketId', 'frente', 'responsable'],
+                    },
                   },
-                  required: ['frente', 'hallazgoAsociado', 'accionCorrectiva', 'responsable'],
+                  actionPlans: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        frente: { type: Type.STRING },
+                        hallazgoAsociado: { type: Type.STRING },
+                        accionCorrectiva: { type: Type.STRING },
+                        responsable: { type: Type.STRING },
+                        fechaCompromiso: { type: Type.STRING },
+                      },
+                      required: ['frente', 'hallazgoAsociado', 'accionCorrectiva', 'responsable'],
+                    },
+                  },
                 },
+                required: ['executiveSummary', 'tickets', 'actionPlans'],
               },
             },
-            required: ['executiveSummary', 'tickets', 'actionPlans'],
-          },
-        },
-      })
-      );
-
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+          })
+        );
+        parsed = JSON.parse((response.text ?? '{}').trim());
+      }
       const rawTickets = Array.isArray(parsed.tickets) ? parsed.tickets : [];
       const rawPlans = Array.isArray(parsed.actionPlans) ? parsed.actionPlans : [];
 
