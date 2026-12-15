@@ -104,6 +104,85 @@ interface ReportIngestPreview {
   actionPlans: ActionPlan[];
 }
 
+type QueuedImageItem = {
+  id: string;
+  dataUrl: string;
+  mimeType: string;
+  fileName: string;
+  sizeKb: number;
+};
+
+async function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error(`No se pudo leer ${file.name}`));
+      }
+    };
+    reader.onerror = () => reject(new Error(`Error leyendo ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function optimizeScreenshotForBatch(
+  file: File
+): Promise<{ dataUrl: string; mimeType: string; sizeKb: number }> {
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const rawSizeKb = Math.max(1, Math.round(file.size / 1024));
+  // Only downscale huge screenshots (>1.6MB) so 15-30+ photos stay fast without losing timestamp legibility
+  if (file.size <= 1.6 * 1024 * 1024) {
+    return {
+      dataUrl: rawDataUrl,
+      mimeType: file.type || 'image/png',
+      sizeKb: rawSizeKb,
+    };
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 2000;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      if (scale >= 1) {
+        resolve({
+          dataUrl: rawDataUrl,
+          mimeType: file.type || 'image/png',
+          sizeKb: rawSizeKb,
+        });
+        return;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve({
+          dataUrl: rawDataUrl,
+          mimeType: file.type || 'image/png',
+          sizeKb: rawSizeKb,
+        });
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const outUrl = canvas.toDataURL('image/jpeg', 0.9);
+      resolve({
+        dataUrl: outUrl,
+        mimeType: 'image/jpeg',
+        sizeKb: Math.max(1, Math.round((outUrl.length * 0.75) / 1024)),
+      });
+    };
+    img.onerror = () =>
+      resolve({
+        dataUrl: rawDataUrl,
+        mimeType: file.type || 'image/png',
+        sizeKb: rawSizeKb,
+      });
+    img.src = rawDataUrl;
+  });
+}
+
 export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
   tickets,
   actionPlans,
@@ -119,15 +198,16 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<RegistrySubTab>('screenshot');
 
-  // --- Screenshot / PDF multi-case AI evaluation & review queue state ---
-  const [uploadKind, setUploadKind] = useState<'image' | 'pdf' | null>(null);
+  // --- Screenshot batch (unlimited) / Word (.docx/.doc) / PDF multi-case AI evaluation & review queue state ---
+  const [uploadKind, setUploadKind] = useState<'images' | 'pdf' | 'word' | null>(null);
+  const [queuedImages, setQueuedImages] = useState<QueuedImageItem[]>([]);
   const [uploadedDataUrl, setUploadedDataUrl] = useState<string | null>(null);
-  const [uploadedMime, setUploadedMime] = useState<string>('image/png');
-  const [uploadedFileName, setUploadedFileName] = useState<string>('muestra.pdf');
+  const [uploadedFileName, setUploadedFileName] = useState<string>('muestra.docx');
   const [uploadedSizeKb, setUploadedSizeKb] = useState<number>(0);
   const [frontHint, setFrontHint] = useState<string>('');
   const [auditorNotes, setAuditorNotes] = useState<string>('');
   const [evaluatingShot, setEvaluatingShot] = useState(false);
+  const [evalProgressMsg, setEvalProgressMsg] = useState<string>('');
   const [shotError, setShotError] = useState<string | null>(null);
   const [shotSuccess, setShotSuccess] = useState<string | null>(null);
   const [reviewDrafts, setReviewDrafts] = useState<AuditReviewDraft[]>([]);
@@ -298,74 +378,244 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
     });
   };
 
-  const loadAuditFile = (file: File) => {
+  const resetReviewQueue = () => {
     setShotError(null);
     setShotSuccess(null);
     setReviewDrafts([]);
     setActiveDraftIdx(0);
     setSampleSummary('');
     clearGeneratedDocs();
+  };
 
+  const loadAuditFiles = async (fileList: File[], appendImages = false) => {
+    if (fileList.length === 0) return;
+    resetReviewQueue();
+
+    const first = fileList[0];
+    const lowerFirst = first.name.toLowerCase();
     const isPdf =
-      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (file.size > 24 * 1024 * 1024) {
+      first.type === 'application/pdf' || lowerFirst.endsWith('.pdf');
+    const isWord =
+      lowerFirst.endsWith('.docx') ||
+      lowerFirst.endsWith('.doc') ||
+      first.type ===
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      first.type === 'application/msword';
+
+    if (fileList.length === 1 && (isPdf || isWord)) {
+      if (first.size > 40 * 1024 * 1024) {
+        setShotError(
+          'El archivo supera 40 MB. Divide el documento o sube las fotos directamente en lote.'
+        );
+        return;
+      }
+      const dataUrl = await readFileAsDataUrl(first);
+      setQueuedImages([]);
+      setUploadKind(isPdf ? 'pdf' : 'word');
+      setUploadedDataUrl(dataUrl);
+      setUploadedFileName(first.name);
+      setUploadedSizeKb(Math.max(1, Math.round(first.size / 1024)));
+      return;
+    }
+
+    const imageFiles = fileList.filter(
+      (f) =>
+        f.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name)
+    );
+    if (imageFiles.length === 0) {
       setShotError(
-        'El archivo supera el límite de 24 MB. Reduce el tamaño del PDF o divide la muestra.'
+        'Formato no compatible. Sube archivos Word (.docx / .doc), PDF (.pdf) o un lote de fotos (.png, .jpg, .webp).'
       );
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setUploadKind(isPdf ? 'pdf' : 'image');
-        setUploadedDataUrl(reader.result);
-        setUploadedMime(
-          isPdf ? 'application/pdf' : file.type || 'image/png'
-        );
-        setUploadedFileName(
-          file.name || (isPdf ? 'muestra_casos.pdf' : 'pantallazo.png')
-        );
-        setUploadedSizeKb(Math.max(1, Math.round(file.size / 1024)));
-      }
-    };
-    reader.readAsDataURL(file);
+    const optimized = await Promise.all(
+      imageFiles.map(async (file, idx) => {
+        const opt = await optimizeScreenshotForBatch(file);
+        return {
+          id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          dataUrl: opt.dataUrl,
+          mimeType: opt.mimeType,
+          fileName: file.name || `Captura_${idx + 1}.png`,
+          sizeKb: opt.sizeKb,
+        } satisfies QueuedImageItem;
+      })
+    );
+
+    setUploadedDataUrl(null);
+    setUploadKind('images');
+    setQueuedImages((prev) => {
+      const next = appendImages ? [...prev, ...optimized] : optimized;
+      const totalKb = next.reduce((acc, item) => acc + item.sizeKb, 0);
+      setUploadedSizeKb(totalKb);
+      setUploadedFileName(
+        next.length === 1
+          ? next[0].fileName
+          : `Lote_${next.length}_Pantallazos.png`
+      );
+      return next;
+    });
   };
 
   const handleAuditFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) loadAuditFile(file);
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) {
+      void loadAuditFiles(files, false);
+    }
+    e.target.value = '';
+  };
+
+  const handleAppendMoreImages = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) {
+      void loadAuditFiles(files, true);
+    }
+    e.target.value = '';
+  };
+
+  const handleRemoveQueuedImage = (id: string) => {
+    setQueuedImages((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      if (next.length === 0) {
+        setUploadKind(null);
+        setUploadedSizeKb(0);
+      } else {
+        setUploadedSizeKb(next.reduce((acc, item) => acc + item.sizeKb, 0));
+        setUploadedFileName(
+          next.length === 1
+            ? next[0].fileName
+            : `Lote_${next.length}_Pantallazos.png`
+        );
+      }
+      return next;
+    });
   };
 
   const handleScreenshotPaste = (e: React.ClipboardEvent) => {
     const items = e.clipboardData?.items;
     if (!items) return;
+    const pastedFiles: File[] = [];
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
       if (item.type.startsWith('image/') || item.type === 'application/pdf') {
         const blob = item.getAsFile();
-        if (blob) {
-          loadAuditFile(blob);
-          e.preventDefault();
-          break;
-        }
+        if (blob) pastedFiles.push(blob);
       }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      const shouldAppend =
+        uploadKind === 'images' &&
+        pastedFiles.every((f) => f.type.startsWith('image/'));
+      void loadAuditFiles(pastedFiles, shouldAppend);
+    }
+  };
+
+  const mapApiCasesToDrafts = (
+    rawCases: Array<{
+      caseNumber?: number;
+      paginaReferencia?: string;
+      resumenEvaluacion?: string;
+      plantillaGenerada?: string;
+      ticket: AuditTicket;
+    }>,
+    fallbackRef: string
+  ): AuditReviewDraft[] =>
+    rawCases.map((item, idx) =>
+      ticketToReviewDraft(
+        {
+          ...item.ticket,
+          Hallazgo_Detalle: sanitizeFrontNomenclature(
+            item.ticket.Hallazgo_Detalle || ''
+          ),
+          Accion_Recomendada: sanitizeFrontNomenclature(
+            item.ticket.Accion_Recomendada || ''
+          ),
+        },
+        {
+          caseNumber: item.caseNumber ?? idx + 1,
+          paginaReferencia: item.paginaReferencia || `${fallbackRef} ${idx + 1}`,
+          resumenEvaluacion: sanitizeFrontNomenclature(
+            item.resumenEvaluacion || ''
+          ),
+          plantillaGenerada: sanitizeFrontNomenclature(
+            item.plantillaGenerada || ''
+          ),
+        }
+      )
+    );
+
+  const finalizeSampleEvaluation = async (
+    drafts: AuditReviewDraft[],
+    summaryText: string,
+    sourceLabel: string
+  ) => {
+    const nextSummary = sanitizeFrontNomenclature(summaryText);
+    setReviewDrafts(drafts);
+    setActiveDraftIdx(0);
+    setSampleSummary(nextSummary);
+
+    const builtTickets = drafts.map((d, idx) =>
+      buildAuditTicketFromDraft(d, 'screenshot_ai', `AUTO-${idx + 1}`)
+    );
+    const derivedPlans = buildGapActionPlansFromTickets(builtTickets);
+    const pkg = await generateManagementPackage(
+      {
+        tickets: builtTickets,
+        actionPlans: derivedPlans,
+        executiveNarrative: nextSummary,
+      },
+      uploadedFileName
+    );
+
+    const pdfUrl = URL.createObjectURL(pkg.pdfBlob);
+    const docxUrl = URL.createObjectURL(pkg.docxBlob);
+    clearGeneratedDocs();
+    setGeneratedDocs({
+      pdfUrl,
+      pdfName: pkg.pdfFilename,
+      docxUrl,
+      docxName: pkg.docxFilename,
+      generatedAt: new Date().toLocaleTimeString('es-CO', {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+    });
+
+    if (autoExportDocs && drafts.length >= 1) {
+      triggerBlobDownload(pkg.pdfBlob, pkg.pdfFilename);
+      setTimeout(() => {
+        triggerBlobDownload(pkg.docxBlob, pkg.docxFilename);
+      }, 350);
+      setShotSuccess(
+        `${sourceLabel} auditado (${drafts.length} ${drafts.length === 1 ? 'caso' : 'casos'}). Se generaron y descargaron ${pkg.pdfFilename} y ${pkg.docxFilename}.`
+      );
+    } else {
+      setShotSuccess(
+        `${sourceLabel} auditado (${drafts.length} ${drafts.length === 1 ? 'caso' : 'casos'}). Revisa cada hallazgo antes de guardar en el tablero.`
+      );
     }
   };
 
   const handleEvaluateUpload = async () => {
-    if (!uploadedDataUrl || !uploadKind) {
+    const hasImages = uploadKind === 'images' && queuedImages.length > 0;
+    const hasDoc = (uploadKind === 'pdf' || uploadKind === 'word') && uploadedDataUrl;
+    if (!hasImages && !hasDoc) {
       setShotError(
-        'Primero adjunta un PDF consolidado (3–4 casos) o pega un pantallazo.'
+        'Primero adjunta un Word (.docx/.doc), un PDF o un lote de fotos/pantallazos.'
       );
       return;
     }
+
     setEvaluatingShot(true);
+    setEvalProgressMsg('');
     setShotError(null);
     setShotSuccess(null);
 
     try {
       if (uploadKind === 'pdf') {
+        setEvalProgressMsg('Analizando páginas del PDF...');
         const resp = await fetch('/api/audit/evaluate-pdf', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -388,96 +638,53 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           );
         }
 
-        const drafts: AuditReviewDraft[] = rawCases.map(
-          (
-            item: {
-              caseNumber?: number;
-              paginaReferencia?: string;
-              resumenEvaluacion?: string;
-              plantillaGenerada?: string;
-              ticket: AuditTicket;
-            },
-            idx: number
-          ) =>
-            ticketToReviewDraft(
-              {
-                ...item.ticket,
-                Hallazgo_Detalle: sanitizeFrontNomenclature(
-                  item.ticket.Hallazgo_Detalle || ''
-                ),
-                Accion_Recomendada: sanitizeFrontNomenclature(
-                  item.ticket.Accion_Recomendada || ''
-                ),
-              },
-              {
-                caseNumber: item.caseNumber ?? idx + 1,
-                paginaReferencia: item.paginaReferencia || `Página ${idx + 1}`,
-                resumenEvaluacion: sanitizeFrontNomenclature(
-                  item.resumenEvaluacion || ''
-                ),
-                plantillaGenerada: sanitizeFrontNomenclature(
-                  item.plantillaGenerada || ''
-                ),
-              }
-            )
-        );
-
-        const nextSummary = sanitizeFrontNomenclature(
+        const drafts = mapApiCasesToDrafts(rawCases, 'Página');
+        await finalizeSampleEvaluation(
+          drafts,
           data.resumenMuestra ||
-            `Muestra PDF procesada (${drafts.length} casos detectados para revisión).`
+            `Muestra PDF procesada (${drafts.length} casos detectados para revisión).`,
+          'PDF'
         );
-        setReviewDrafts(drafts);
-        setActiveDraftIdx(0);
-        setSampleSummary(nextSummary);
-
-        // Automatically generate PDF + Word (.docx) executive package for management
-        const builtTickets = drafts.map((d, idx) =>
-          buildAuditTicketFromDraft(d, 'screenshot_ai', `AUTO-${idx + 1}`)
-        );
-        const derivedPlans = buildGapActionPlansFromTickets(builtTickets);
-        const pkg = await generateManagementPackage(
-          {
-            tickets: builtTickets,
-            actionPlans: derivedPlans,
-            executiveNarrative: nextSummary,
-          },
-          uploadedFileName
-        );
-
-        const pdfUrl = URL.createObjectURL(pkg.pdfBlob);
-        const docxUrl = URL.createObjectURL(pkg.docxBlob);
-        clearGeneratedDocs();
-        setGeneratedDocs({
-          pdfUrl,
-          pdfName: pkg.pdfFilename,
-          docxUrl,
-          docxName: pkg.docxFilename,
-          generatedAt: new Date().toLocaleTimeString('es-CO', {
-            hour: '2-digit',
-            minute: '2-digit',
+      } else if (uploadKind === 'word') {
+        setEvalProgressMsg('Extrayendo imágenes originales y texto de Word sin distorsión...');
+        const resp = await fetch('/api/audit/evaluate-word', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileBase64: uploadedDataUrl,
+            fileName: uploadedFileName,
+            frontHint,
+            auditorNotes,
           }),
         });
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data.error || 'No se pudo auditar el documento Word.');
+        }
 
-        if (autoExportDocs) {
-          triggerBlobDownload(pkg.pdfBlob, pkg.pdfFilename);
-          setTimeout(() => {
-            triggerBlobDownload(pkg.docxBlob, pkg.docxFilename);
-          }, 350);
-          setShotSuccess(
-            `PDF auditado (${drafts.length} casos). Se generaron y descargaron automáticamente ${pkg.pdfFilename} y ${pkg.docxFilename} para gerencia y coordinación.`
-          );
-        } else {
-          setShotSuccess(
-            `PDF auditado (${drafts.length} casos). Archivos PDF y Word (.docx) listos para descargar en la bandeja de revisión.`
+        const rawCases = Array.isArray(data.cases) ? data.cases : [];
+        if (rawCases.length === 0) {
+          throw new Error(
+            'No se detectaron casos auditables en el documento Word. Verifica que las capturas o tablas estén completas.'
           );
         }
-      } else {
+
+        const drafts = mapApiCasesToDrafts(rawCases, 'Word Captura');
+        await finalizeSampleEvaluation(
+          drafts,
+          data.resumenMuestra ||
+            `Documento Word evaluado (${drafts.length} casos detectados).`,
+          'Word'
+        );
+      } else if (queuedImages.length === 1) {
+        setEvalProgressMsg('Analizando pantallazo...');
+        const onlyImg = queuedImages[0];
         const resp = await fetch('/api/audit/evaluate-screenshot', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            imageBase64: uploadedDataUrl,
-            mimeType: uploadedMime,
+            imageBase64: onlyImg.dataUrl,
+            mimeType: onlyImg.mimeType,
             frontHint,
             auditorNotes,
           }),
@@ -499,7 +706,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           },
           {
             caseNumber: 1,
-            paginaReferencia: 'Captura única',
+            paginaReferencia: onlyImg.fileName || 'Captura única',
             resumenEvaluacion: sanitizeFrontNomenclature(
               data.resumenEvaluacion || ''
             ),
@@ -508,13 +715,75 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             ),
           }
         );
-        const nextSummary = sanitizeFrontNomenclature(
+        await finalizeSampleEvaluation(
+          [draft],
           data.resumenEvaluacion ||
-            `Evaluación visual de ${draft.ticketId} lista para revisión.`
+            `Evaluación visual de ${draft.ticketId} lista para revisión.`,
+          'Pantallazo'
         );
-        setReviewDrafts([draft]);
-        setActiveDraftIdx(0);
-        setSampleSummary(nextSummary);
+      } else {
+        // Batch mode (2, 15, 20, 30+ images): process cleanly in chunks of 4 photos
+        const chunkSize = 4;
+        const totalImages = queuedImages.length;
+        const totalChunks = Math.ceil(totalImages / chunkSize);
+        const collectedCases: Array<{
+          caseNumber?: number;
+          paginaReferencia?: string;
+          resumenEvaluacion?: string;
+          plantillaGenerada?: string;
+          ticket: AuditTicket;
+        }> = [];
+        const chunkSummaries: string[] = [];
+
+        for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
+          const start = chunkIdx * chunkSize;
+          const end = Math.min(start + chunkSize, totalImages);
+          setEvalProgressMsg(
+            `Analizando bloque ${chunkIdx + 1} de ${totalChunks} (fotos ${start + 1}–${end} de ${totalImages})...`
+          );
+          const slice = queuedImages.slice(start, end);
+          const resp = await fetch('/api/audit/evaluate-images-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              images: slice.map((item) => ({
+                imageBase64: item.dataUrl,
+                mimeType: item.mimeType,
+                fileName: item.fileName,
+              })),
+              frontHint,
+              auditorNotes,
+              startIndex: collectedCases.length,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            throw new Error(
+              data.error ||
+                `Error evaluando el bloque ${chunkIdx + 1} de ${totalChunks}.`
+            );
+          }
+          if (typeof data.resumenMuestra === 'string' && data.resumenMuestra.trim()) {
+            chunkSummaries.push(data.resumenMuestra.trim());
+          }
+          if (Array.isArray(data.cases)) {
+            collectedCases.push(...data.cases);
+          }
+        }
+
+        if (collectedCases.length === 0) {
+          throw new Error(
+            'No se detectaron casos auditables en el lote de fotos. Verifica la legibilidad de los pantallazos.'
+          );
+        }
+
+        const drafts = mapApiCasesToDrafts(collectedCases, 'Captura');
+        await finalizeSampleEvaluation(
+          drafts,
+          chunkSummaries[0] ||
+            `Lote de ${totalImages} fotos auditado (${drafts.length} casos detectados).`,
+          `Lote de ${totalImages} fotos`
+        );
       }
     } catch (err) {
       setShotError(
@@ -522,6 +791,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       );
     } finally {
       setEvaluatingShot(false);
+      setEvalProgressMsg('');
     }
   };
 
@@ -664,6 +934,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       setActiveDraftIdx(0);
       setSampleSummary('');
       setUploadedDataUrl(null);
+      setQueuedImages([]);
       setUploadKind(null);
       setAuditorNotes('');
     } catch (err) {
@@ -934,7 +1205,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             Registro de Auditoría, Informes y Evaluación Visual
           </h2>
           <p className="text-xs text-slate-500">
-            Sube un PDF consolidado (muestra de 3–4 casos) o un pantallazo individual para auditar hallazgos, revisar antes de presentar y generar plantillas
+            Sube documentos Word (.docx / .doc) sin distorsión de PDF, PDFs consolidados o lotes ilimitados de fotos (15, 20+ pantallazos semanales)
           </p>
         </div>
 
@@ -944,7 +1215,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
         >
           {[
-            { id: 'screenshot' as const, label: 'Evaluar PDF / Pantallazo (IA)' },
+            { id: 'screenshot' as const, label: 'Evaluar Fotos / Word / PDF (IA)' },
             { id: 'report' as const, label: 'Alimentar desde Informe' },
             { id: 'manual' as const, label: 'Registro Manual' },
             { id: 'batch' as const, label: 'Carga Masiva' },
@@ -968,7 +1239,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
         </div>
       </div>
 
-      {/* TAB 1: EVALUAR PDF CONSOLIDADO O PANTALLAZO + BANDEJA DE REVISIÓN PREVIA */}
+      {/* TAB 1: EVALUAR WORD (.docx/.doc), PDF O LOTE ILIMITADO DE FOTOS + BANDEJA DE REVISIÓN PREVIA */}
       {subTab === 'screenshot' && (
         <div
           onPaste={handleScreenshotPaste}
@@ -978,10 +1249,10 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             <div>
               <h3 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
                 <FileText className="w-4 h-4 text-[#1d4ed8]" />
-                Auditoría de Muestra en PDF Consolidado o Pantallazo
+                Auditoría de Muestra en Word (.docx / .doc), PDF o Lote de Fotos (Sin Límite)
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Adjunta tu PDF con los pantallazos de 3 a 4 casos (o pega una captura con Ctrl+V). Revisa y ajusta cada hallazgo y plantilla antes de aprobar o presentar.
+                Evita la distorsión al pasar de Word a PDF: sube directamente tu archivo .docx/.doc o selecciona 15+ pantallazos en lote (también puedes pegar múltiples capturas con Ctrl+V).
               </p>
             </div>
           </div>
@@ -991,15 +1262,60 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             <div className="lg:col-span-4 space-y-4">
               <label
                 htmlFor="screenshot-input"
-                className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 rounded-xl p-6 text-center cursor-pointer hover:border-[#1d4ed8] hover:bg-slate-50/70 transition-colors"
+                className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 rounded-xl p-5 text-center cursor-pointer hover:border-[#1d4ed8] hover:bg-slate-50/70 transition-colors"
               >
-                {uploadedDataUrl && uploadKind === 'image' ? (
+                {uploadKind === 'images' && queuedImages.length === 1 ? (
                   <img
-                    src={uploadedDataUrl}
+                    src={queuedImages[0].dataUrl}
                     alt="Vista previa del pantallazo de ticket"
-                    className="max-h-[240px] w-auto object-contain rounded-lg border border-slate-200"
+                    className="max-h-[220px] w-auto object-contain rounded-lg border border-slate-200"
                   />
-                ) : uploadedDataUrl && uploadKind === 'pdf' ? (
+                ) : uploadKind === 'images' && queuedImages.length > 1 ? (
+                  <div className="w-full space-y-2.5 text-left">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#1e3a8a] tabular-nums">
+                        {queuedImages.length} fotos en lote listas
+                      </span>
+                      <span className="text-slate-500 tabular-nums">
+                        {uploadedSizeKb >= 1024
+                          ? `${(uploadedSizeKb / 1024).toFixed(1)} MB`
+                          : `${uploadedSizeKb} KB`}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5 max-h-[190px] overflow-y-auto p-1 bg-slate-50 rounded-lg border border-slate-200">
+                      {queuedImages.map((img, idx) => (
+                        <div
+                          key={img.id}
+                          className="relative group aspect-square rounded border border-slate-200 bg-white overflow-hidden"
+                        >
+                          <img
+                            src={img.dataUrl}
+                            alt={`Captura ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              handleRemoveQueuedImage(img.id);
+                            }}
+                            title={`Quitar ${img.fileName}`}
+                            className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-slate-900/75 text-white flex items-center justify-center opacity-85 hover:bg-red-600"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                          <span className="absolute bottom-0 left-0 right-0 bg-slate-900/65 text-[9px] text-white text-center px-0.5 truncate tabular-nums">
+                            #{idx + 1}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-[11px] text-center font-medium text-[#1d4ed8]">
+                      Clic aquí para reemplazar el lote
+                    </div>
+                  </div>
+                ) : uploadedDataUrl && (uploadKind === 'pdf' || uploadKind === 'word') ? (
                   <div className="w-full flex flex-col items-center gap-2 py-2">
                     <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center">
                       <FileText className="w-6 h-6 text-[#1d4ed8]" />
@@ -1008,7 +1324,13 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
                       {uploadedFileName}
                     </div>
                     <div className="text-xs text-slate-500 tabular-nums">
-                      PDF consolidado · {uploadedSizeKb >= 1024 ? `${(uploadedSizeKb / 1024).toFixed(1)} MB` : `${uploadedSizeKb} KB`}
+                      {uploadKind === 'word'
+                        ? 'Documento Word (extracción sin distorsión)'
+                        : 'PDF consolidado'}{' '}
+                      ·{' '}
+                      {uploadedSizeKb >= 1024
+                        ? `${(uploadedSizeKb / 1024).toFixed(1)} MB`
+                        : `${uploadedSizeKb} KB`}
                     </div>
                     <span className="text-xs font-medium text-[#1d4ed8]">
                       Clic para reemplazar archivo
@@ -1018,21 +1340,53 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
                   <>
                     <UploadCloud className="w-8 h-8 text-[#1d4ed8] mb-2" />
                     <span className="text-sm font-medium text-slate-800">
-                      Subir PDF de casos (.pdf) o pantallazo (.png, .jpg)
+                      Subir Word (.docx / .doc), PDF o Lote de Fotos
                     </span>
                     <span className="text-xs text-slate-500 mt-1">
-                      Ideal para muestras consolidadas de 3 a 4 casos. También soporta Ctrl+V para imágenes.
+                      Sin límite de 4–5 fotos: selecciona 15, 20 o más capturas a la vez, o pega con Ctrl+V.
                     </span>
                   </>
                 )}
                 <input
                   id="screenshot-input"
                   type="file"
-                  accept="application/pdf,.pdf,image/png,image/jpeg,image/webp"
+                  multiple
+                  accept="application/pdf,.pdf,.docx,.doc,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg,image/webp"
                   onChange={handleAuditFileChange}
                   className="sr-only"
                 />
               </label>
+
+              {uploadKind === 'images' && (
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="screenshot-append-input"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-[#1d4ed8]" />
+                    Agregar más fotos al lote
+                    <input
+                      id="screenshot-append-input"
+                      type="file"
+                      multiple
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleAppendMoreImages}
+                      className="sr-only"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQueuedImages([]);
+                      setUploadKind(null);
+                      setUploadedSizeKb(0);
+                    }}
+                    className="text-xs text-slate-500 hover:text-red-600"
+                  >
+                    Limpiar lote
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3">
                 <div>
@@ -1079,30 +1433,37 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
                     className="mt-0.5 rounded border-slate-300 text-[#1d4ed8] focus:ring-[#1d4ed8]"
                   />
                   <span>
-                    Generar y descargar automáticamente <strong>PDF y Word (.docx)</strong> para gerencia al subir PDF
+                    Generar y descargar automáticamente <strong>PDF y Word (.docx)</strong> para gerencia al auditar la muestra
                   </span>
                 </label>
               </div>
 
               <button
                 type="button"
-                disabled={!uploadedDataUrl || evaluatingShot}
+                disabled={
+                  evaluatingShot ||
+                  (!uploadedDataUrl && queuedImages.length === 0)
+                }
                 onClick={handleEvaluateUpload}
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#1d4ed8] text-white text-sm font-medium hover:bg-[#1e3a8a] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               >
                 {evaluatingShot ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    {uploadKind === 'pdf'
-                      ? 'Auditando PDF y generando informes PDF/Word...'
-                      : 'Evaluando pantallazo y generando plantilla...'}
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span className="truncate">
+                      {evalProgressMsg || 'Auditando muestra y generando informes...'}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4" />
-                    {uploadKind === 'pdf'
-                      ? 'Auditar Muestra PDF y Generar PDF + Word'
-                      : 'Evaluar Pantallazo y Generar Plantilla'}
+                    {uploadKind === 'word'
+                      ? 'Auditar Word Sin Distorsión'
+                      : uploadKind === 'pdf'
+                        ? 'Auditar Muestra PDF'
+                        : queuedImages.length > 1
+                          ? `Auditar Lote (${queuedImages.length} Fotos)`
+                          : 'Evaluar Muestra y Generar Plantilla'}
                   </>
                 )}
               </button>
@@ -1130,16 +1491,16 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
               {reviewDrafts.length === 0 ? (
                 <div className="border border-slate-200 rounded-xl p-6 bg-slate-50/70 text-xs text-slate-600 space-y-2.5">
                   <div className="font-semibold text-slate-800 text-sm">
-                    Flujo de Auditoría y Revisión Previa al Comité
+                    Flujo de Auditoría Sin Distorsión y Lotes Semanales (15+ Casos)
                   </div>
                   <p>
-                    1. Pega los pantallazos de tu muestra aleatoria (3 a 4 casos) en un archivo PDF y súbelo en el panel izquierdo.
+                    1. Sube directamente tu documento <strong>Word (.docx / .doc)</strong> para extraer las capturas originales con máxima nitidez (sin pérdida por conversión a PDF), o selecciona un <strong>lote completo de 15+ fotos</strong> a la vez.
                   </p>
                   <p>
-                    2. La aplicación detecta cada caso del PDF por separado, evalúa tiempos ANS (≤ 15 min Mesa de Ayuda / &lt; 60 min Soporte en Sitio), plantilla, ortografía y evidencia, y genera la plantilla ITSM estandarizada para cada uno.
+                    2. La aplicación procesa cada bloque automáticamente, detecta cada ticket por separado, evalúa tiempos ANS (≤ 15 min Mesa de Ayuda / &lt; 60 min Soporte en Sitio), plantilla, ortografía y evidencia, y genera la plantilla ITSM estandarizada.
                   </p>
                   <p>
-                    3. Todos los resultados llegan primero a esta <strong>bandeja de revisión editable</strong>: podrás corregir puntajes, ajustar hallazgos, editar plantillas, descartar casos o copiar el resumen antes de guardar y presentar.
+                    3. Todos los resultados llegan primero a esta <strong>bandeja de revisión editable</strong>: podrás ajustar hallazgos y plantillas, descargar el informe ejecutivo PDF + Word Colsof y guardar todo en el tablero.
                   </p>
                 </div>
               ) : (
@@ -1267,7 +1628,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
                   <div
                     role="tablist"
                     aria-label="Casos detectados en la muestra"
-                    className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-[260px] overflow-y-auto pr-1"
                   >
                     {reviewDrafts.map((d, idx) => {
                       const calc = recalculateDraftMetrics(d);

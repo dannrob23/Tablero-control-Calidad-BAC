@@ -15,9 +15,11 @@ import io
 import json
 import re
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import gspread
 import pandas as pd
@@ -894,6 +896,316 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
     return json.loads((resp.text or "{}").strip())
 
 
+def _orden_natural(clave: str) -> List[Any]:
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", clave)]
+
+
+def extraer_contenido_docx(docx_bytes: bytes) -> Dict[str, Any]:
+    """Extrae texto ordenado e imágenes originales intactas (sin compresión PDF) desde un .docx."""
+    textos: List[str] = []
+    try:
+        doc = Document(io.BytesIO(docx_bytes))
+        for p in doc.paragraphs:
+            if p.text.strip():
+                textos.append(p.text.strip())
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                celdas = [c.text.strip().replace("\n", " ") for c in row.cells if c.text.strip()]
+                if celdas:
+                    textos.append(" | ".join(celdas))
+    except Exception:
+        pass
+
+    imagenes: List[Dict[str, Any]] = []
+    omitidas_vector: List[str] = []
+    ext_validas = {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
+
+    with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+        rels_map: Dict[str, str] = {}
+        if "word/_rels/document.xml.rels" in zf.namelist():
+            rels_xml = zf.read("word/_rels/document.xml.rels")
+            root_rels = ET.fromstring(rels_xml)
+            for rel in root_rels:
+                r_id = rel.attrib.get("Id", "")
+                target = rel.attrib.get("Target", "").lstrip("/")
+                if target and not target.startswith("word/"):
+                    target = f"word/{target.lstrip('../')}"
+                if r_id and target:
+                    rels_map[r_id] = target
+
+        rutas_ordenadas: List[str] = []
+        vistas = set()
+        if "word/document.xml" in zf.namelist():
+            doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            for r_id in re.findall(r'r:(?:embed|link)="([^"]+)"', doc_xml):
+                ruta = rels_map.get(r_id, "")
+                if ruta.startswith("word/media/") and ruta not in vistas:
+                    vistas.add(ruta)
+                    rutas_ordenadas.append(ruta)
+
+        restantes = sorted(
+            [
+                n
+                for n in zf.namelist()
+                if n.startswith("word/media/") and not n.endswith("/") and n not in vistas
+            ],
+            key=_orden_natural,
+        )
+        rutas_ordenadas.extend(restantes)
+
+        for media_path in rutas_ordenadas:
+            nombre = media_path.split("/")[-1]
+            ext = nombre.rsplit(".", 1)[-1].lower() if "." in nombre else ""
+            if ext not in ext_validas:
+                omitidas_vector.append(nombre)
+                continue
+            raw_img = zf.read(media_path)
+            if not raw_img:
+                continue
+            try:
+                pil_img = Image.open(io.BytesIO(raw_img))
+                if pil_img.mode not in ("RGB", "RGBA"):
+                    pil_img = pil_img.convert("RGB")
+                imagenes.append({"name": nombre, "image": pil_img})
+            except Exception:
+                omitidas_vector.append(nombre)
+
+    return {
+        "text": "\n".join(textos).strip(),
+        "images": imagenes,
+        "skipped_non_raster": omitidas_vector,
+    }
+
+
+def extraer_texto_doc_binario(doc_bytes: bytes) -> str:
+    """Extracción mejor esfuerzo de texto legible en archivos .doc antiguos binarios."""
+    fragmentos: List[str] = []
+    try:
+        utf16_txt = doc_bytes.decode("utf-16le", errors="ignore")
+        for m in re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ0-9][A-Za-zÁÉÍÓÚáéíóúÑñ0-9\s\.,;:/\-_@#\(\)%]{12,}", utf16_txt):
+            fragmentos.append(m.strip())
+    except Exception:
+        pass
+    if len("\n".join(fragmentos)) < 80:
+        latin_txt = doc_bytes.decode("latin-1", errors="ignore")
+        for m in re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ0-9][A-Za-zÁÉÍÓÚáéíóúÑñ0-9\s\.,;:/\-_@#\(\)%]{16,}", latin_txt):
+            fragmentos.append(m.strip())
+    limpio = "\n".join(dict.fromkeys(fragmentos))
+    return re.sub(r"\s{3,}", " ", limpio).strip()
+
+
+def _llamar_gemini_lote_imagenes(
+    lote_imgs: List[Dict[str, Any]],
+    origen_label: str,
+    start_idx: int,
+    frente_sugerido: str = "",
+    notas_auditor: str = "",
+    texto_complementario: str = "",
+) -> Dict[str, Any]:
+    client = obtener_cliente_gemini()
+    manifiesto = "\n".join(
+        f"- Captura {start_idx + i + 1}: {item['name']}" for i, item in enumerate(lote_imgs)
+    )
+    extra_txt = (
+        f"\nTexto complementario extraído del Word:\n{texto_complementario[:8000]}"
+        if texto_complementario
+        else ""
+    )
+    prompt = f"""Eres un Auditor Senior de Calidad ITSM/ANS.
+Analiza TODAS las capturas adjuntas correspondientes a {origen_label}.
+Puede haber 1 o más casos por imagen. Identifica cada ticket por separado en orden y audítalo:
+- Mesa de Ayuda: tiempo de escalamiento <= 15 min desde recepción.
+- Soporte en Sitio: primera nota/respuesta < 60 min desde recepción.
+- Evalúa uso de plantilla ('Cumple', 'Parcial', 'No Cumple'), ortografía ('Cumple', 'Con Observaciones', 'No Cumple'), evidencia ('Sí', 'No', 'N/A') y estado ('Abierto', 'En espera', 'Cerrado').
+- Fecha por defecto si falta: {date.today().isoformat()}.
+- En 'paginaReferencia' indica el nombre de la captura correspondiente.
+- Genera 'plantillaGenerada' completa y 'resumenMuestra' ejecutivo (2-4 líneas).
+Capturas en este bloque:
+{manifiesto}{extra_txt}
+Frente sugerido: {frente_sugerido or 'Detección automática'}.
+Notas auditor: {notas_auditor or 'Ninguna'}.
+Nómina oficial: {GUIA_NOMINA_IA}
+Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia,
+ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
+ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada)."""
+
+    contents: List[Any] = [item["image"] for item in lote_imgs] + [prompt]
+    resp = None
+    last_err: Optional[Exception] = None
+    for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+        try:
+            resp = client.models.generate_content(
+                model=modelo,
+                contents=contents,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            break
+        except Exception as exc:
+            last_err = exc
+            if "503" not in str(exc) and "UNAVAILABLE" not in str(exc) and "429" not in str(exc):
+                raise
+    if resp is None:
+        raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
+    return json.loads((resp.text or "{}").strip())
+
+
+def evaluar_imagenes_lote_gemini(
+    imagenes_info: List[Dict[str, Any]],
+    frente_sugerido: str = "",
+    notas_auditor: str = "",
+    origen_label: str = "lote de pantallazos",
+    texto_complementario: str = "",
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Evalúa un lote ilimitado de capturas (15, 20, 30+ fotos) en bloques de 4 imágenes."""
+    if not _obtener_gemini_key():
+        raise RuntimeError(
+            "El análisis visual de pantallazos requiere GEMINI_API_KEY en Settings → Secrets (DeepSeek solo analiza texto)."
+        )
+    chunk_size = 4
+    total_imgs = len(imagenes_info)
+    total_bloques = max(1, (total_imgs + chunk_size - 1) // chunk_size)
+    todos_casos: List[Dict[str, Any]] = []
+    resumenes: List[str] = []
+
+    for b_idx in range(total_bloques):
+        ini = b_idx * chunk_size
+        fin = min(ini + chunk_size, total_imgs)
+        lote = imagenes_info[ini:fin]
+        if progress_cb:
+            progress_cb(
+                b_idx + 1,
+                total_bloques,
+                f"Analizando bloque {b_idx + 1} de {total_bloques} (capturas {ini + 1}–{fin} de {total_imgs})...",
+            )
+        res = _llamar_gemini_lote_imagenes(
+            lote,
+            origen_label=f"{origen_label} (bloque {b_idx + 1}/{total_bloques})",
+            start_idx=len(todos_casos),
+            frente_sugerido=frente_sugerido,
+            notas_auditor=notas_auditor,
+            texto_complementario=texto_complementario if b_idx == 0 else "",
+        )
+        res_txt = str(res.get("resumenMuestra") or "").strip()
+        if res_txt:
+            resumenes.append(res_txt)
+        for item in res.get("cases", []):
+            item_copy = dict(item)
+            item_copy["caseNumber"] = len(todos_casos) + 1
+            if not item_copy.get("paginaReferencia"):
+                ref_i = min(len(todos_casos), total_imgs - 1)
+                item_copy["paginaReferencia"] = imagenes_info[ref_i]["name"]
+            todos_casos.append(item_copy)
+
+    return {
+        "resumenMuestra": resumenes[0]
+        if resumenes
+        else f"Lote de {total_imgs} capturas auditado ({len(todos_casos)} casos detectados).",
+        "cases": todos_casos,
+    }
+
+
+def _evaluar_texto_word_ia(
+    texto_word: str,
+    nombre_archivo: str,
+    frente_sugerido: str = "",
+    notas_auditor: str = "",
+) -> Dict[str, Any]:
+    prompt = f"""Eres un Auditor Senior de Calidad ITSM/ANS.
+Analiza el texto extraído del documento Word ({nombre_archivo}), separa cada caso/ticket y audita cada uno:
+- Mesa de Ayuda: escalamiento <= 15 min. Soporte en Sitio: 1.ª nota < 60 min.
+- Evalúa uso de plantilla ('Cumple', 'Parcial', 'No Cumple'), ortografía ('Cumple', 'Con Observaciones', 'No Cumple'), evidencia ('Sí', 'No', 'N/A') y estado ('Abierto', 'En espera', 'Cerrado').
+- Fecha por defecto si falta: {date.today().isoformat()}.
+- Frente sugerido: {frente_sugerido or 'Detección automática'}.
+- Notas auditor: {notas_auditor or 'Ninguna'}.
+- Nómina oficial: {GUIA_NOMINA_IA}
+Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia,
+ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
+ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada).
+
+TEXTO DEL DOCUMENTO WORD:
+{texto_word[:28000]}"""
+
+    if _obtener_deepseek_key() and (_preferir_deepseek() or not _obtener_gemini_key()):
+        return _llamar_deepseek_json(
+            prompt,
+            "Eres un Auditor Senior de Calidad ITSM/ANS. Devuelve estrictamente un JSON válido.",
+        )
+
+    client = obtener_cliente_gemini()
+    resp = None
+    last_err: Optional[Exception] = None
+    for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+        try:
+            resp = client.models.generate_content(
+                model=modelo,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            break
+        except Exception as exc:
+            last_err = exc
+            if "503" not in str(exc) and "UNAVAILABLE" not in str(exc):
+                raise
+    if resp is None:
+        raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
+    return json.loads((resp.text or "{}").strip())
+
+
+def evaluar_word_casos_ia(
+    word_bytes: bytes,
+    nombre_archivo: str = "muestra.docx",
+    frente_sugerido: str = "",
+    notas_auditor: str = "",
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Audita documentos .docx (extrayendo imágenes originales sin distorsión + texto) o .doc (texto)."""
+    es_docx = nombre_archivo.lower().endswith(".docx")
+    if not es_docx:
+        texto_doc = extraer_texto_doc_binario(word_bytes)
+        if len(texto_doc) < 35:
+            raise RuntimeError(
+                "Este archivo .doc antiguo contiene capturas en formato binario que no pueden extraerse sin conversión. "
+                "Guárdalo en Word como '.docx' o sube las fotos directamente en lote para analizarlas sin distorsión."
+            )
+        return _evaluar_texto_word_ia(texto_doc, nombre_archivo, frente_sugerido, notas_auditor)
+
+    contenido = extraer_contenido_docx(word_bytes)
+    imgs = contenido["images"]
+    texto = contenido["text"]
+    omitidas = contenido["skipped_non_raster"]
+
+    if imgs:
+        if _obtener_gemini_key():
+            res = evaluar_imagenes_lote_gemini(
+                imgs,
+                frente_sugerido=frente_sugerido,
+                notas_auditor=notas_auditor,
+                origen_label=f"documento Word '{nombre_archivo}' (imágenes originales sin pérdida PDF)",
+                texto_complementario=texto,
+                progress_cb=progress_cb,
+            )
+            if omitidas:
+                res["resumenMuestra"] = (
+                    f"{res.get('resumenMuestra', '')} (Se omitieron objetos vectoriales: {', '.join(omitidas)})."
+                ).strip()
+            return res
+        if len(texto) >= 40:
+            return _evaluar_texto_word_ia(texto, nombre_archivo, frente_sugerido, notas_auditor)
+        raise RuntimeError(
+            f"El archivo .docx contiene {len(imgs)} captura(s) incrustada(s) sin texto suficiente. Agrega GEMINI_API_KEY en Settings → Secrets para evaluar imágenes de Word."
+        )
+
+    if len(texto) >= 25:
+        return _evaluar_texto_word_ia(texto, nombre_archivo, frente_sugerido, notas_auditor)
+
+    if omitidas:
+        raise RuntimeError(
+            f"El archivo Word solo contiene objetos vectoriales ({', '.join(omitidas)}) sin imágenes PNG/JPG ni texto legible. Pega capturas como imagen en el .docx o sube las fotos directamente."
+        )
+    raise RuntimeError("El archivo .docx está vacío o no contiene casos auditables.")
+
+
 def extraer_informe_gemini(texto_informe: str, nombre_archivo: str) -> Dict[str, Any]:
     """Extrae tickets auditables, planes de acción y resumen ejecutivo usando DeepSeek o Gemini."""
     prompt = f"""Analiza el siguiente informe operativo TI ({nombre_archivo}) y extrae los tickets auditables
@@ -1362,7 +1674,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
 
     t_shot, t_report, t_manual, t_masiva, t_plan = st.tabs(
         [
-            "Evaluar Pantallazo (IA)",
+            "Evaluar Fotos / Word / PDF (IA)",
             "Alimentar desde Informe",
             "Registro Manual",
             "Carga Masiva (Excel / CSV)",
@@ -1371,13 +1683,14 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
     )
 
     with t_shot:
-        st.subheader("Evaluación de Muestra en PDF Consolidado o Pantallazo (Revisión Previa)")
+        st.subheader("Auditoría de Muestra en Word (.docx/.doc), PDF o Lote de Fotos (Sin Límite)")
         st.caption(
-            "Sube un PDF con los pantallazos de 3 a 4 casos (o una imagen individual). Revisa y ajusta los hallazgos y plantillas antes de guardar en la base."
+            "Evita la distorsión al convertir de Word a PDF: sube tu .docx/.doc directamente o selecciona 15, 20 o más pantallazos en lote sin límite."
         )
-        img_file = st.file_uploader(
-            "Subir PDF consolidado (.pdf) o pantallazo (.png, .jpg, .webp)",
-            type=["pdf", "png", "jpg", "jpeg", "webp"],
+        uploaded_files = st.file_uploader(
+            "Subir Word (.docx, .doc), PDF (.pdf) o múltiples fotos (.png, .jpg, .webp)",
+            type=["pdf", "docx", "doc", "png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True,
             key="shot_uploader",
         )
         c_s1, c_s2 = st.columns(2)
@@ -1388,60 +1701,123 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
         )
         shot_notas = c_s2.text_input("Notas adicionales del auditor", key="shot_notes")
 
-        if img_file is not None:
-            es_pdf = img_file.name.lower().endswith(".pdf") or img_file.type == "application/pdf"
-            if es_pdf:
-                st.info(f"PDF cargado: {img_file.name} ({max(1, len(img_file.getvalue()) // 1024)} KB)")
-            else:
-                st.image(img_file, caption="Pantallazo cargado", width=420)
-            btn_txt = (
-                "Auditar Casos del PDF y Generar Plantillas"
-                if es_pdf
-                else "Evaluar Pantallazo y Generar Plantilla"
+        if uploaded_files:
+            primer_archivo = uploaded_files[0]
+            nombre_low = primer_archivo.name.lower()
+            es_pdf = len(uploaded_files) == 1 and (
+                nombre_low.endswith(".pdf") or primer_archivo.type == "application/pdf"
             )
-            if st.button(btn_txt, type="primary", key="btn_eval_shot"):
+            es_word = len(uploaded_files) == 1 and (
+                nombre_low.endswith(".docx") or nombre_low.endswith(".doc")
+            )
+            archivos_img = [
+                f
+                for f in uploaded_files
+                if f.name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"))
+                or (f.type or "").startswith("image/")
+            ]
+
+            if es_pdf:
+                st.info(
+                    f"PDF cargado: {primer_archivo.name} ({max(1, len(primer_archivo.getvalue()) // 1024)} KB)"
+                )
+                btn_txt = "Auditar Casos del PDF y Generar Plantillas"
+            elif es_word:
+                st.info(
+                    f"Word cargado ({primer_archivo.name} · {max(1, len(primer_archivo.getvalue()) // 1024)} KB) — extracción de imágenes originales sin distorsión PDF."
+                )
+                btn_txt = "Auditar Word Sin Distorsión y Generar Plantillas"
+            elif len(archivos_img) == 1:
+                st.image(archivos_img[0], caption=f"Pantallazo cargado: {archivos_img[0].name}", width=420)
+                btn_txt = "Evaluar Pantallazo y Generar Plantilla"
+            elif len(archivos_img) > 1:
+                st.info(f"Lote listo: {len(archivos_img)} pantallazos cargados (sin límite de cantidad).")
+                cols_prev = st.columns(5)
+                for idx_p, f_img in enumerate(archivos_img[:15]):
+                    with cols_prev[idx_p % 5]:
+                        st.image(f_img, caption=f"#{idx_p + 1}", use_container_width=True)
+                if len(archivos_img) > 15:
+                    st.caption(f"+ {len(archivos_img) - 15} capturas adicionales en el lote.")
+                btn_txt = f"Auditar Lote Completo ({len(archivos_img)} Fotos)"
+            else:
+                st.warning("Si subes PDF o Word, adjunta 1 documento a la vez; para fotos puedes seleccionar 15+ juntas.")
+                btn_txt = ""
+
+            if btn_txt and st.button(btn_txt, type="primary", key="btn_eval_shot"):
                 try:
+                    barra_prog = st.progress(0, text="Preparando análisis con IA...")
+                    frente_hint_val = "" if shot_frente == "Detección automática" else shot_frente
+
+                    def _actualizar_prog(bloque: int, total: int, msg: str) -> None:
+                        pct = min(95, max(10, int((bloque / max(1, total)) * 90)))
+                        barra_prog.progress(pct, text=msg)
+
                     with st.spinner("Analizando muestra con IA..."):
                         if es_pdf:
-                            ev_pdf = evaluar_pdf_casos_gemini(
-                                img_file.getvalue(),
-                                img_file.name,
-                                "" if shot_frente == "Detección automática" else shot_frente,
+                            barra_prog.progress(30, text="Analizando páginas del PDF...")
+                            ev_res_multi = evaluar_pdf_casos_gemini(
+                                primer_archivo.getvalue(),
+                                primer_archivo.name,
+                                frente_hint_val,
                                 shot_notas,
                             )
-                            casos_limpios = []
-                            for c_raw in ev_pdf.get("cases", []):
-                                c_copy = dict(c_raw)
-                                for campo_txt in (
-                                    "hallazgoDetalle",
-                                    "accionRecomendada",
-                                    "resumenEvaluacion",
-                                    "plantillaGenerada",
-                                ):
-                                    c_copy[campo_txt] = sanitizar_nomenclatura_frente(c_copy.get(campo_txt, ""))
-                                casos_limpios.append(c_copy)
-                            resumen_limpio = sanitizar_nomenclatura_frente(ev_pdf.get("resumenMuestra", ""))
-                            st.session_state["shot_eval_cases"] = casos_limpios
-                            st.session_state["shot_eval_summary"] = resumen_limpio
-                            st.session_state["shot_eval_filename"] = img_file.name
-                        else:
+                            nombre_fuente = primer_archivo.name
+                        elif es_word:
+                            barra_prog.progress(15, text="Extrayendo capturas originales y texto del Word...")
+                            ev_res_multi = evaluar_word_casos_ia(
+                                primer_archivo.getvalue(),
+                                primer_archivo.name,
+                                frente_hint_val,
+                                shot_notas,
+                                progress_cb=_actualizar_prog,
+                            )
+                            nombre_fuente = primer_archivo.name
+                        elif len(archivos_img) == 1:
+                            barra_prog.progress(40, text="Evaluando pantallazo individual...")
                             ev = evaluar_pantallazo_gemini(
-                                img_file.getvalue(),
-                                "" if shot_frente == "Detección automática" else shot_frente,
+                                archivos_img[0].getvalue(),
+                                frente_hint_val,
                                 shot_notas,
                             )
                             ev["caseNumber"] = 1
-                            ev["paginaReferencia"] = "Captura única"
+                            ev["paginaReferencia"] = archivos_img[0].name
+                            ev_res_multi = {
+                                "resumenMuestra": ev.get("resumenEvaluacion", ""),
+                                "cases": [ev],
+                            }
+                            nombre_fuente = archivos_img[0].name
+                        else:
+                            imgs_payload: List[Dict[str, Any]] = []
+                            for f_img in archivos_img:
+                                pil_i = Image.open(io.BytesIO(f_img.getvalue()))
+                                if pil_i.mode not in ("RGB", "RGBA"):
+                                    pil_i = pil_i.convert("RGB")
+                                imgs_payload.append({"name": f_img.name, "image": pil_i})
+                            ev_res_multi = evaluar_imagenes_lote_gemini(
+                                imgs_payload,
+                                frente_sugerido=frente_hint_val,
+                                notas_auditor=shot_notas,
+                                origen_label=f"lote de {len(imgs_payload)} pantallazos semanales",
+                                progress_cb=_actualizar_prog,
+                            )
+                            nombre_fuente = f"Lote_{len(imgs_payload)}_Pantallazos"
+
+                        casos_limpios = []
+                        for c_raw in ev_res_multi.get("cases", []):
+                            c_copy = dict(c_raw)
                             for campo_txt in (
                                 "hallazgoDetalle",
                                 "accionRecomendada",
                                 "resumenEvaluacion",
                                 "plantillaGenerada",
                             ):
-                                ev[campo_txt] = sanitizar_nomenclatura_frente(ev.get(campo_txt, ""))
-                            st.session_state["shot_eval_cases"] = [ev]
-                            st.session_state["shot_eval_summary"] = ev.get("resumenEvaluacion", "")
-                            st.session_state["shot_eval_filename"] = img_file.name
+                                c_copy[campo_txt] = sanitizar_nomenclatura_frente(c_copy.get(campo_txt, ""))
+                            casos_limpios.append(c_copy)
+                        resumen_limpio = sanitizar_nomenclatura_frente(ev_res_multi.get("resumenMuestra", ""))
+                        st.session_state["shot_eval_cases"] = casos_limpios
+                        st.session_state["shot_eval_summary"] = resumen_limpio
+                        st.session_state["shot_eval_filename"] = nombre_fuente
+                        barra_prog.progress(100, text=f"Completado: {len(casos_limpios)} caso(s) listo(s) para revisión.")
                 except Exception as exc:
                     st.error(f"Error al evaluar la muestra: {exc}")
 
@@ -1566,9 +1942,14 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
 
     with t_report:
         st.subheader("Alimentar Reporte desde Informes Operativos")
-        st.caption("Carga un informe semanal (.txt, .md, .csv) o pega el texto operativo para extraer tickets y planes hacia la base de datos.")
-        rep_file = st.file_uploader("Subir informe (.txt, .md, .csv)", type=["txt", "md", "csv"], key="rep_file_up")
-        rep_txt_default = rep_file.getvalue().decode("utf-8", errors="ignore") if rep_file is not None else ""
+        st.caption("Carga un informe semanal (.docx, .txt, .md, .csv) o pega el texto operativo para extraer tickets y planes hacia la base de datos.")
+        rep_file = st.file_uploader("Subir informe (.docx, .txt, .md, .csv)", type=["docx", "txt", "md", "csv"], key="rep_file_up")
+        if rep_file is not None and rep_file.name.lower().endswith(".docx"):
+            rep_txt_default = extraer_contenido_docx(rep_file.getvalue()).get("text", "")
+        elif rep_file is not None:
+            rep_txt_default = rep_file.getvalue().decode("utf-8", errors="ignore")
+        else:
+            rep_txt_default = ""
         rep_texto = st.text_area("Contenido del informe", value=rep_txt_default, height=180, key="rep_txt_area")
         if st.button("Extraer Casos e Incorporar a la Base", type="primary", key="btn_ingest_rep"):
             if len(rep_texto.strip()) < 15:

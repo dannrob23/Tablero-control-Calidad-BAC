@@ -10,6 +10,10 @@ import {
   type ActionPlan,
   type FrontType,
 } from './src/utils/itsmAnalytics.ts';
+import {
+  extractDocxContent,
+  extractLegacyDocText,
+} from './src/utils/wordParser.ts';
 import { TEAM_DIRECTORY } from './src/data/teamDirectory.ts';
 
 const OFFICIAL_ROSTER_GUIDE = [
@@ -78,9 +82,241 @@ function formatGeminiError(error: unknown, fallback: string): { status: number; 
   return { status: 500, message: raw || fallback };
 }
 
+const MULTI_CASE_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    resumenMuestra: { type: Type.STRING },
+    cases: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          caseNumber: { type: Type.INTEGER },
+          paginaReferencia: { type: Type.STRING },
+          ticketId: { type: Type.STRING },
+          fechaAuditoria: { type: Type.STRING },
+          sitioRegional: { type: Type.STRING },
+          frente: { type: Type.STRING },
+          responsable: { type: Type.STRING },
+          horaRecepcion: { type: Type.STRING },
+          horaAtencion: { type: Type.STRING },
+          usoPlantilla: { type: Type.STRING },
+          ortografiaCoherencia: { type: Type.STRING },
+          evidenciaAdjunta: { type: Type.STRING },
+          estadoTicket: { type: Type.STRING },
+          hallazgoDetalle: { type: Type.STRING },
+          accionRecomendada: { type: Type.STRING },
+          resumenEvaluacion: { type: Type.STRING },
+          plantillaGenerada: { type: Type.STRING },
+        },
+        required: [
+          'ticketId',
+          'frente',
+          'usoPlantilla',
+          'ortografiaCoherencia',
+          'evidenciaAdjunta',
+          'estadoTicket',
+          'hallazgoDetalle',
+          'accionRecomendada',
+          'resumenEvaluacion',
+          'plantillaGenerada',
+        ],
+      },
+    },
+  },
+  required: ['resumenMuestra', 'cases'],
+};
+
+function mapNormalizedMultiCases(
+  rawCases: unknown[],
+  prefix: string,
+  refFallbackPrefix: string,
+  startIndex = 0
+) {
+  return rawCases.map((raw, idx) => {
+    const item = (raw ?? {}) as Record<string, unknown>;
+    const normalized = normalizeEvaluatedTicket(
+      item as Record<string, string>,
+      'screenshot_ai',
+      `${prefix}${startIndex + idx + 1}`
+    );
+    return {
+      caseNumber:
+        typeof item.caseNumber === 'number' && item.caseNumber > 0
+          ? startIndex + idx + 1
+          : startIndex + idx + 1,
+      paginaReferencia:
+        typeof item.paginaReferencia === 'string' && item.paginaReferencia.trim()
+          ? item.paginaReferencia.trim()
+          : `${refFallbackPrefix} ${startIndex + idx + 1}`,
+      resumenEvaluacion:
+        typeof item.resumenEvaluacion === 'string'
+          ? item.resumenEvaluacion.trim()
+          : '',
+      plantillaGenerada:
+        normalized.generatedTemplate ||
+        (typeof item.plantillaGenerada === 'string' ? item.plantillaGenerada : ''),
+      ticket: normalized,
+    };
+  });
+}
+
+async function evaluateImageChunkWithGemini(opts: {
+  images: Array<{ base64: string; mimeType: string; name: string }>;
+  frontHint?: string;
+  auditorNotes?: string;
+  extraTextContext?: string;
+  sourceLabel: string;
+  startIndex: number;
+}) {
+  const ai = getGeminiClient();
+  const today = new Date().toISOString().slice(0, 10);
+  const imageManifest = opts.images
+    .map((img, i) => `- Imagen ${opts.startIndex + i + 1}: ${img.name}`)
+    .join('\n');
+
+  const prompt = `Eres un Auditor Senior de Calidad ITSM/ANS.
+Analiza TODAS las imágenes adjuntas correspondientes a ${opts.sourceLabel}.
+Puede haber 1 caso por imagen o más de un caso en una misma captura. Identifica cada caso/ticket por separado en orden de aparición y audítalo según las reglas ITSM/ANS:
+- Mesa de Ayuda: tiempo de escalamiento <= 15 minutos desde la hora de recepción.
+- Soporte en Sitio: primera nota/respuesta en sitio < 60 minutos desde la hora de recepción.
+- Uso de plantilla estándar ("Cumple", "Parcial" o "No Cumple").
+- Ortografía y coherencia ("Cumple", "Con Observaciones" o "No Cumple").
+- Evidencia adjunta ("Sí", "No" o "N/A") y estado del ticket ("Abierto", "En espera" o "Cerrado").
+- Si falta la fecha en algún pantallazo, usa ${today} e indícalo en el hallazgo. Si falta una hora exacta, estima razonablemente o deja constancia en "hallazgoDetalle".
+- En "paginaReferencia", indica el nombre de la captura o referencia de imagen correspondiente.
+- Para CADA caso detectado, genera una "plantillaGenerada" completa lista para copiar en la herramienta ITSM (Mesa de Ayuda o Soporte en Sitio).
+- Redacta un "resumenMuestra" ejecutivo (2 a 4 líneas) consolidando este bloque de casos.
+${OFFICIAL_ROSTER_GUIDE}
+Imágenes incluidas en este bloque:
+${imageManifest}
+${opts.extraTextContext ? `\nTexto complementario extraído del documento Word:\n${opts.extraTextContext.slice(0, 8000)}` : ''}
+${opts.frontHint ? `Sugerencia general de frente del auditor: ${opts.frontHint}` : ''}
+${opts.auditorNotes ? `Instrucciones o foco del auditor: ${opts.auditorNotes}` : ''}`;
+
+  const parts: Array<
+    | { inlineData: { mimeType: string; data: string } }
+    | { text: string }
+  > = opts.images.map((img) => ({
+    inlineData: {
+      mimeType: img.mimeType,
+      data: img.base64,
+    },
+  }));
+  parts.push({ text: prompt });
+
+  const response = await generateWithModelFallback((model) =>
+    ai.models.generateContent({
+      model,
+      contents: { parts },
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
+      },
+    })
+  );
+
+  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    resumenMuestra?: string;
+    cases?: unknown[];
+  };
+  const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
+  const cases = mapNormalizedMultiCases(
+    rawCases,
+    'IMG',
+    'Captura',
+    opts.startIndex
+  );
+  return {
+    resumenMuestra: (parsed.resumenMuestra || '').trim(),
+    cases,
+  };
+}
+
+async function evaluateWordTextCases(opts: {
+  text: string;
+  fileName: string;
+  frontHint?: string;
+  auditorNotes?: string;
+}) {
+  const deepseekKey = (process.env.DEEPSEEK_API_KEY || '').trim();
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const useDeepseek =
+    Boolean(deepseekKey) &&
+    (!geminiKey || (process.env.AI_PROVIDER || '').toLowerCase() === 'deepseek');
+
+  const today = new Date().toISOString().slice(0, 10);
+  const prompt = `Eres un Auditor Senior de Calidad ITSM/ANS.
+Analiza el texto extraído del documento Word (${opts.fileName}), identifica cada caso/ticket por separado y audítalo según las reglas ITSM/ANS:
+- Mesa de Ayuda: escalamiento <= 15 minutos desde la hora de recepción.
+- Soporte en Sitio: primera nota/respuesta < 60 minutos desde la hora de recepción.
+- Evalúa uso de plantilla ("Cumple", "Parcial" o "No Cumple"), ortografía ("Cumple", "Con Observaciones" o "No Cumple"), evidencia ("Sí", "No" o "N/A") y estado ("Abierto", "En espera" o "Cerrado").
+- Fecha por defecto si falta: ${today}.
+- Genera "plantillaGenerada" completa y "resumenMuestra" ejecutivo.
+${OFFICIAL_ROSTER_GUIDE}
+${opts.frontHint ? `Sugerencia general de frente: ${opts.frontHint}` : ''}
+${opts.auditorNotes ? `Notas del auditor: ${opts.auditorNotes}` : ''}
+
+CONTENIDO EXTRAÍDO DE WORD:
+${opts.text.slice(0, 28000)}`;
+
+  let parsed: { resumenMuestra?: string; cases?: unknown[] };
+  if (useDeepseek) {
+    const dsRes = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${deepseekKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: (process.env.DEEPSEEK_MODEL || 'deepseek-chat').trim(),
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Eres un Auditor Senior de Calidad ITSM/ANS. Responde estrictamente en JSON con las claves resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia, ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla, ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada).',
+          },
+          { role: 'user', content: prompt },
+        ],
+        response_format: { type: 'json_object' },
+        temperature: 0.1,
+      }),
+    });
+    if (!dsRes.ok) {
+      const errText = await dsRes.text();
+      throw new Error(`Error DeepSeek API (${dsRes.status}): ${errText.slice(0, 180)}`);
+    }
+    const dsJson = (await dsRes.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    parsed = JSON.parse((dsJson.choices?.[0]?.message?.content ?? '{}').trim());
+  } else {
+    const ai = getGeminiClient();
+    const response = await generateWithModelFallback((model) =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
+        },
+      })
+    );
+    parsed = JSON.parse((response.text ?? '{}').trim());
+  }
+
+  const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
+  return {
+    resumenMuestra:
+      (parsed.resumenMuestra || '').trim() ||
+      `Documento Word evaluado (${rawCases.length} casos detectados).`,
+    cases: mapNormalizedMultiCases(rawCases, 'DOC', 'Sección', 0),
+  };
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '35mb' }));
+  app.use(express.json({ limit: '60mb' }));
 
   // 1. Evaluar pantallazo de ticket auditado y generar plantilla ITSM estandarizada
   app.post('/api/audit/evaluate-screenshot', async (req, res) => {
@@ -318,6 +554,217 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         'Error al analizar el archivo PDF con la muestra de casos.'
       );
       console.error('Error /api/audit/evaluate-pdf:', error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 1c. Evaluar lote ilimitado de pantallazos (ej. 15, 20, 30+ fotos semanales)
+  app.post('/api/audit/evaluate-images-batch', async (req, res) => {
+    try {
+      const { images, frontHint, auditorNotes, startIndex = 0 } = req.body ?? {};
+      if (!Array.isArray(images) || images.length === 0) {
+        res.status(400).json({ error: 'Debes adjuntar al menos una imagen para auditar el lote.' });
+        return;
+      }
+
+      if (!(process.env.GEMINI_API_KEY || '').trim()) {
+        res.status(400).json({
+          error:
+            'El análisis visual de pantallazos requiere GEMINI_API_KEY configurada en el servidor (DeepSeek solo procesa texto).',
+        });
+        return;
+      }
+
+      const normalizedImages = images
+        .filter(
+          (img: unknown): img is { imageBase64: string; mimeType?: string; fileName?: string } =>
+            Boolean(img && typeof (img as { imageBase64?: unknown }).imageBase64 === 'string')
+        )
+        .map((img, idx) => ({
+          base64: img.imageBase64.replace(/^data:[^;]+;base64,/, '').trim(),
+          mimeType:
+            typeof img.mimeType === 'string' && img.mimeType.startsWith('image/')
+              ? img.mimeType
+              : 'image/png',
+          name: (img.fileName || `Captura_${Number(startIndex) + idx + 1}.png`).trim(),
+        }))
+        .filter((img) => img.base64.length > 20);
+
+      if (normalizedImages.length === 0) {
+        res.status(400).json({ error: 'Las imágenes adjuntas están vacías o corruptas.' });
+        return;
+      }
+
+      const chunkSize = 4;
+      const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
+      const summaries: string[] = [];
+
+      for (let offset = 0; offset < normalizedImages.length; offset += chunkSize) {
+        const chunk = normalizedImages.slice(offset, offset + chunkSize);
+        const result = await evaluateImageChunkWithGemini({
+          images: chunk,
+          frontHint: typeof frontHint === 'string' ? frontHint : '',
+          auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+          sourceLabel: `lote de pantallazos (${chunk.length} capturas)`,
+          startIndex: Number(startIndex) + allCases.length,
+        });
+        if (result.resumenMuestra) summaries.push(result.resumenMuestra);
+        allCases.push(...result.cases);
+      }
+
+      res.json({
+        resumenMuestra:
+          summaries[0] ||
+          `Lote de ${normalizedImages.length} pantallazos evaluado (${allCases.length} casos detectados).`,
+        cases: allCases,
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(
+        error,
+        'Error al analizar el lote de pantallazos.'
+      );
+      console.error('Error /api/audit/evaluate-images-batch:', error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 1d. Evaluar archivo Word (.docx / .doc) extrayendo imágenes originales sin distorsión + texto
+  app.post('/api/audit/evaluate-word', async (req, res) => {
+    try {
+      const { fileBase64, fileName, frontHint, auditorNotes } = req.body ?? {};
+      if (!fileBase64 || typeof fileBase64 !== 'string') {
+        res.status(400).json({ error: 'Debes adjuntar un archivo Word (.docx o .doc).' });
+        return;
+      }
+
+      const cleanBase64 = fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      if (buffer.length < 100) {
+        res.status(400).json({ error: 'El archivo Word está vacío o corrupto.' });
+        return;
+      }
+
+      const safeName = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'muestra.docx';
+      const isDocx = safeName.toLowerCase().endsWith('.docx');
+      const isLegacyDoc = safeName.toLowerCase().endsWith('.doc') && !isDocx;
+
+      if (isLegacyDoc) {
+        let extractedText = '';
+        try {
+          extractedText = await extractLegacyDocText(buffer);
+        } catch (err) {
+          console.error('Legacy .doc parse error:', err);
+          res.status(400).json({
+            error:
+              'No se pudo leer el archivo .doc antiguo. Guárdalo en Word como .docx o sube los pantallazos directamente en lote.',
+          });
+          return;
+        }
+
+        if (extractedText.length < 25) {
+          res.status(400).json({
+            error:
+              'Este archivo .doc antiguo contiene principalmente capturas incrustadas sin texto legible. En Word usa "Guardar como → .docx" o sube las fotos directamente en lote para analizarlas sin distorsión.',
+          });
+          return;
+        }
+
+        const textResult = await evaluateWordTextCases({
+          text: extractedText,
+          fileName: safeName,
+          frontHint: typeof frontHint === 'string' ? frontHint : '',
+          auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+        });
+        res.json({
+          ...textResult,
+          extractedImagesCount: 0,
+        });
+        return;
+      }
+
+      const { text, images, skippedNonRaster } = await extractDocxContent(buffer);
+
+      if (images.length > 0) {
+        if (!(process.env.GEMINI_API_KEY || '').trim()) {
+          if (text.length >= 40) {
+            const textOnly = await evaluateWordTextCases({
+              text,
+              fileName: safeName,
+              frontHint: typeof frontHint === 'string' ? frontHint : '',
+              auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+            });
+            res.json({
+              ...textOnly,
+              extractedImagesCount: images.length,
+            });
+            return;
+          }
+          res.status(400).json({
+            error: `El archivo Word contiene ${images.length} pantallazo(s) incrustado(s) sin texto suficiente. Configura GEMINI_API_KEY para analizar imágenes de Word directamente.`,
+          });
+          return;
+        }
+
+        const chunkSize = 4;
+        const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
+        const summaries: string[] = [];
+
+        for (let offset = 0; offset < images.length; offset += chunkSize) {
+          const chunk = images.slice(offset, offset + chunkSize);
+          const chunkRes = await evaluateImageChunkWithGemini({
+            images: chunk,
+            frontHint: typeof frontHint === 'string' ? frontHint : '',
+            auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+            extraTextContext: offset === 0 ? text : undefined,
+            sourceLabel: `documento Word "${safeName}" (imágenes originales sin compresión PDF, bloque ${Math.floor(offset / chunkSize) + 1})`,
+            startIndex: allCases.length,
+          });
+          if (chunkRes.resumenMuestra) summaries.push(chunkRes.resumenMuestra);
+          allCases.push(...chunkRes.cases);
+        }
+
+        const summaryNote =
+          skippedNonRaster.length > 0
+            ? ` (Se omitieron ${skippedNonRaster.length} objetos vectoriales no raster: ${skippedNonRaster.join(', ')}).`
+            : '';
+
+        res.json({
+          resumenMuestra:
+            (summaries.join(' ') ||
+              `Documento Word (.docx) evaluado con ${images.length} imagen(es) originales intactas: ${allCases.length} casos detectados.`) +
+            summaryNote,
+          cases: allCases,
+          extractedImagesCount: images.length,
+        });
+        return;
+      }
+
+      if (text.length >= 25) {
+        const textResult = await evaluateWordTextCases({
+          text,
+          fileName: safeName,
+          frontHint: typeof frontHint === 'string' ? frontHint : '',
+          auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+        });
+        res.json({
+          ...textResult,
+          extractedImagesCount: 0,
+        });
+        return;
+      }
+
+      res.status(400).json({
+        error:
+          skippedNonRaster.length > 0
+            ? `El documento Word solo contiene objetos vectoriales (${skippedNonRaster.join(', ')}) sin imágenes PNG/JPG ni texto legible. Pega los pantallazos como imagen o súbelos directamente en lote.`
+            : 'El archivo .docx no contiene imágenes ni texto auditable.',
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(
+        error,
+        'Error al analizar el archivo Word (.docx / .doc).'
+      );
+      console.error('Error /api/audit/evaluate-word:', error);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
