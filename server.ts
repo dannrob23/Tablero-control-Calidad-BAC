@@ -55,21 +55,29 @@ async function generateWithModelFallback<T>(
     const model = models[i];
     const extraConfig: Record<string, unknown> =
       model === 'gemini-4-hydrogen'
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
         : {};
     try {
       return await fn(model, extraConfig);
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
+      if (Object.keys(extraConfig).length > 0 && msg.toLowerCase().includes('thinking')) {
+        try {
+          return await fn(model, {});
+        } catch (retryErr) {
+          lastError = retryErr;
+        }
+      }
+      const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
       const retryable =
-        msg.includes('503') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('429') ||
-        msg.includes('404') ||
-        msg.includes('400');
+        errMsg.includes('503') ||
+        errMsg.includes('UNAVAILABLE') ||
+        errMsg.includes('429') ||
+        errMsg.includes('404') ||
+        errMsg.includes('400');
       if (!retryable || i === models.length - 1) {
-        throw err;
+        throw lastError;
       }
       await new Promise((r) => setTimeout(r, 400));
     }
