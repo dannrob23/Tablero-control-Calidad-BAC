@@ -226,14 +226,40 @@ export const SITE_REGIONAL_OPTIONS = [
   'Centro de Copiado',
 ];
 
+const PERSON_TOKEN_ALIASES: Record<string, string> = {
+  jhon: 'johan',
+  duban: 'duvan',
+  jeison: 'yeison',
+};
+
+const PLACEHOLDER_PERSON_KEYS = new Set([
+  '',
+  'n a',
+  'na',
+  'sin asignar',
+  'mda colsof',
+  'mesa de ayuda',
+  'soporte en sitio',
+  'colsof',
+]);
+
 export function normalizePersonKey(value: string): string {
-  return (value || '')
+  const base = (value || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[.,;:/\\_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  if (!base) return '';
+  return base
+    .split(' ')
+    .map((tok) => PERSON_TOKEN_ALIASES[tok] || tok)
+    .join(' ');
+}
+
+export function isPlaceholderPersonName(rawName: string): boolean {
+  return PLACEHOLDER_PERSON_KEYS.has(normalizePersonKey(rawName));
 }
 
 function getTokens(normalized: string): string[] {
@@ -252,7 +278,7 @@ function tokenMatchesCandidate(targetToken: string, candidateTokens: string[]): 
 
 export function findTeamMemberByName(rawName: string): TeamMember | undefined {
   const target = normalizePersonKey(rawName);
-  if (!target || target === 'n a' || target === 'na' || target === 'sin asignar') {
+  if (isPlaceholderPersonName(target)) {
     return undefined;
   }
 

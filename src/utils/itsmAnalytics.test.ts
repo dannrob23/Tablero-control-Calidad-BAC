@@ -373,3 +373,64 @@ test('findTeamMemberByName and buildLeaderboard unify David Dabinson variants in
   assert.equal(filtered.length, 3);
 });
 
+import { INITIAL_ACTION_PLANS, INITIAL_AUDIT_TICKETS } from '../data/seedData';
+import { buildWeeklyTrends } from './itsmAnalytics';
+
+test('report name aliases (Jhon->Johan, Dabinson->David, Brayan Duban->Duvan) unify cleanly and exclude placeholders from ranking', () => {
+  assert.equal(
+    canonicalizePersonName('Jhon Sebastián Moreno'),
+    'Johan Sebastian Moreno Valencia'
+  );
+  assert.equal(
+    canonicalizePersonName('Jhon Sebastián Moreno Valencia'),
+    'Johan Sebastian Moreno Valencia'
+  );
+  assert.equal(
+    canonicalizePersonName('Dabinson David Cárdenas'),
+    'David Dabinson Cardenas Amaris'
+  );
+  assert.equal(
+    canonicalizePersonName('Brayan Duban Álvarez'),
+    'Brayan Duvan Alvarez Vega'
+  );
+
+  const mdaWithPlaceholder = INITIAL_AUDIT_TICKETS.filter((t) => t.Frente === 'Mesa de Ayuda');
+  const mdaBoard = buildLeaderboard(mdaWithPlaceholder, 'Mesa de Ayuda');
+  assert.ok(!mdaBoard.some((r) => r.person.toLowerCase().includes('mda colsof')));
+  assert.ok(mdaBoard.some((r) => r.person === 'Juan Carlos Montoya Hernandez'));
+  assert.ok(mdaBoard.some((r) => r.person === 'Carlos Andres Torres Gordillo'));
+  assert.ok(mdaBoard.some((r) => r.person === 'Heidy Yuliana Castro Lara'));
+});
+
+test('consolidated official PDF datasets compute exact dual-front KPIs and multi-week trends', () => {
+  const dec03Subset = INITIAL_AUDIT_TICKETS.filter((t) => t.ID_Registro.startsWith('AUD-0312-'));
+  assert.equal(dec03Subset.length, 12);
+
+  const dec03Kpi = computeKpiSummary(dec03Subset);
+  assert.equal(dec03Kpi.total, 6);
+  assert.equal(dec03Kpi.mdaPct, 33.3);
+  assert.equal(dec03Kpi.sitioPct, 50);
+
+  const fullKpi = computeKpiSummary(INITIAL_AUDIT_TICKETS);
+  assert.equal(fullKpi.total, 33);
+
+  const trends = buildWeeklyTrends(INITIAL_AUDIT_TICKETS);
+  assert.deepEqual(
+    trends.map((w) => w.week),
+    ['2026-S48', '2026-S49', '2026-S50']
+  );
+
+  const sitioBoard = buildLeaderboard(INITIAL_AUDIT_TICKETS, 'Soporte en Sitio');
+  assert.ok(sitioBoard.length >= 10);
+  assert.equal(
+    sitioBoard.filter((r) => r.person === 'David Dabinson Cardenas Amaris').length,
+    1
+  );
+  assert.equal(
+    sitioBoard.filter((r) => r.person === 'Johan Sebastian Moreno Valencia').length,
+    1
+  );
+  assert.ok(INITIAL_ACTION_PLANS.length >= 10);
+});
+
+

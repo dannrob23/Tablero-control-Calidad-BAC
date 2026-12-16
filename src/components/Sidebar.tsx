@@ -36,7 +36,7 @@ interface SidebarProps {
   onCloseMobile: () => void;
   user: { email: string | null; displayName: string | null } | null;
   authReady: boolean;
-  cloudEmpty: boolean;
+  missingOfficialCount: number;
   linkedSheet: { spreadsheetId: string; spreadsheetUrl: string; title: string } | null;
   sheetBusy: boolean;
   onSignInGoogle: () => void;
@@ -69,7 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   user,
   authReady,
-  cloudEmpty,
+  missingOfficialCount,
   linkedSheet,
   sheetBusy,
   onSignInGoogle,
@@ -294,14 +294,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="text-blue-200/90 truncate" title={user.email || undefined}>
               {user.email || user.displayName}
             </div>
-            {cloudEmpty && (
+            {missingOfficialCount > 0 && (
               <button
                 type="button"
                 onClick={onSeedCloudDemo}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-700/80 hover:bg-blue-600 text-white font-medium transition-colors"
               >
                 <Database className="w-3.5 h-3.5" />
-                Cargar 6 Casos Demo en Nube
+                <span>Cargar {missingOfficialCount} Casos de Informes</span>
               </button>
             )}
             <button

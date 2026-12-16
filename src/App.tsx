@@ -2,7 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { CheckCircle2, FileSpreadsheet, Menu, Plus, RefreshCw, X } from 'lucide-react';
 import { INITIAL_ACTION_PLANS, INITIAL_AUDIT_TICKETS } from './data/seedData';
-import { canonicalizePersonName, TEAM_DIRECTORY } from './data/teamDirectory';
+import {
+  canonicalizePersonName,
+  isPlaceholderPersonName,
+  TEAM_DIRECTORY,
+} from './data/teamDirectory';
 import {
   buildAuditoriaCsv,
   buildPlanAccionCsv,
@@ -46,8 +50,10 @@ import { AuditRegistryView } from './components/AuditRegistryView';
 import { OperationalMatrixView } from './components/OperationalMatrixView';
 import { StreamlitKitView } from './components/StreamlitKitView';
 
-const STORAGE_TICKETS_KEY = 'itsm_quality_tickets_v2';
-const STORAGE_PLANS_KEY = 'itsm_quality_plans_v2';
+const STORAGE_TICKETS_KEY = 'itsm_quality_tickets_v3';
+const STORAGE_PLANS_KEY = 'itsm_quality_plans_v3';
+const LEGACY_TICKETS_KEY = 'itsm_quality_tickets_v2';
+const LEGACY_PLANS_KEY = 'itsm_quality_plans_v2';
 const STORAGE_REPORTS_KEY = 'itsm_quality_reports_v2';
 const STORAGE_GSHEET_KEY = 'itsm_gsheet_config_v1';
 
@@ -94,6 +100,21 @@ function loadInitialTickets(): AuditTicket[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     }
+    const legacyRaw = localStorage.getItem(LEGACY_TICKETS_KEY);
+    if (legacyRaw) {
+      const parsedLegacy = JSON.parse(legacyRaw);
+      if (Array.isArray(parsedLegacy)) {
+        const customOnly = parsedLegacy.filter(
+          (t: AuditTicket) =>
+            t?.ID_Registro &&
+            t.sourceType !== 'demo_seed' &&
+            !/^AUD-24\d{2}$/.test(t.ID_Registro)
+        );
+        if (customOnly.length > 0) {
+          return mergeTicketsById(customOnly, INITIAL_AUDIT_TICKETS);
+        }
+      }
+    }
   } catch {
     // fallback to seed
   }
@@ -106,6 +127,21 @@ function loadInitialPlans(): ActionPlan[] {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    const legacyRaw = localStorage.getItem(LEGACY_PLANS_KEY);
+    if (legacyRaw) {
+      const parsedLegacy = JSON.parse(legacyRaw);
+      if (Array.isArray(parsedLegacy)) {
+        const customOnly = parsedLegacy.filter(
+          (p: ActionPlan) =>
+            p?.ID_Accion &&
+            !/^PA-10[123]$/.test(p.ID_Accion) &&
+            !SEED_PLAN_IDS.has(p.ID_Accion)
+        );
+        if (customOnly.length > 0) {
+          return mergePlansById(customOnly, INITIAL_ACTION_PLANS);
+        }
+      }
     }
   } catch {
     // fallback to seed
@@ -322,15 +358,26 @@ export default function App() {
   const people = useMemo(() => {
     const set = new Set<string>(TEAM_DIRECTORY.map((m) => m.name));
     tickets.forEach((t) => {
-      if (t.Analista_MDA && t.Analista_MDA !== 'N/A') {
+      if (t.Analista_MDA && !isPlaceholderPersonName(t.Analista_MDA)) {
         set.add(canonicalizePersonName(t.Analista_MDA));
       }
-      if (t.Tecnico_Sitio && t.Tecnico_Sitio !== 'N/A') {
+      if (t.Tecnico_Sitio && !isPlaceholderPersonName(t.Tecnico_Sitio)) {
         set.add(canonicalizePersonName(t.Tecnico_Sitio));
       }
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
   }, [tickets]);
+
+  const missingOfficialCount = useMemo(() => {
+    if (!user) return 0;
+    const uidSuffix = user.uid.slice(0, 6);
+    const existingIds = new Set(cloudTickets.map((t) => t.ID_Registro));
+    return INITIAL_AUDIT_TICKETS.filter(
+      (t) =>
+        !existingIds.has(t.ID_Registro) &&
+        !existingIds.has(`${t.ID_Registro}_${uidSuffix}`)
+    ).length;
+  }, [user, cloudTickets]);
 
   const filteredTickets = useMemo(
     () => filterTickets(tickets, filters),
@@ -566,21 +613,51 @@ export default function App() {
 
   const handleSeedCloudDemo = async () => {
     if (!user) return;
-    const demoTickets = INITIAL_AUDIT_TICKETS.slice(0, 6).map((t) => ({
+    setCloudError(null);
+    const uidSuffix = user.uid.slice(0, 6);
+    const existingTicketIds = new Set(cloudTickets.map((t) => t.ID_Registro));
+    const existingPlanIds = new Set(cloudPlans.map((p) => p.ID_Accion));
+
+    const officialTickets = INITIAL_AUDIT_TICKETS.filter(
+      (t) =>
+        !existingTicketIds.has(t.ID_Registro) &&
+        !existingTicketIds.has(`${t.ID_Registro}_${uidSuffix}`)
+    ).map((t) => ({
       ...t,
-      ID_Registro: `${t.ID_Registro}_${user.uid.slice(0, 6)}`,
+      ID_Registro: `${t.ID_Registro}_${uidSuffix}`,
       sourceType: 'demo_seed' as const,
     }));
-    const demoPlans = INITIAL_ACTION_PLANS.slice(0, 2).map((p) => ({
+
+    const officialPlans = INITIAL_ACTION_PLANS.filter(
+      (p) =>
+        !existingPlanIds.has(p.ID_Accion) &&
+        !existingPlanIds.has(`${p.ID_Accion}_${uidSuffix}`)
+    ).map((p) => ({
       ...p,
-      ID_Accion: `${p.ID_Accion}_${user.uid.slice(0, 6)}`,
+      ID_Accion: `${p.ID_Accion}_${uidSuffix}`,
     }));
-    await saveTicketsToFirestore(user.uid, demoTickets);
-    await saveActionPlansToFirestore(user.uid, demoPlans);
-    void syncLinkedSheetSilently(
-      mergeTicketsById(demoTickets, tickets),
-      mergePlansById(demoPlans, actionPlans)
-    );
+
+    if (officialTickets.length === 0 && officialPlans.length === 0) {
+      setSheetNotice('La base de informes oficiales ya se encuentra sincronizada en tu cuenta.');
+      return;
+    }
+
+    try {
+      if (officialTickets.length > 0) {
+        await saveTicketsToFirestore(user.uid, officialTickets);
+      }
+      if (officialPlans.length > 0) {
+        await saveActionPlansToFirestore(user.uid, officialPlans);
+      }
+      const nextTickets = mergeTicketsById(officialTickets, tickets);
+      const nextPlans = mergePlansById(officialPlans, actionPlans);
+      setSheetNotice(
+        `Se cargaron ${officialTickets.length} registro(s) de informes oficiales y ${officialPlans.length} plan(es) de acción en Firestore.`
+      );
+      void syncLinkedSheetSilently(nextTickets, nextPlans);
+    } catch (err) {
+      setCloudError(formatReadableCloudError(err));
+    }
   };
 
   const handleAddTickets = async (newRows: AuditTicket[]) => {
@@ -708,7 +785,7 @@ export default function App() {
             : null
         }
         authReady={authReady}
-        cloudEmpty={Boolean(user && cloudTickets.length === 0)}
+        missingOfficialCount={missingOfficialCount}
         linkedSheet={linkedSheet}
         sheetBusy={sheetBusy}
         onSignInGoogle={handleSignInGoogle}

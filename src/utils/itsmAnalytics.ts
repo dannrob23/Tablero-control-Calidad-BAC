@@ -2,6 +2,7 @@ import {
   canonicalizePersonName,
   findTeamMemberByName,
   getPersonGroupingKey,
+  isPlaceholderPersonName,
 } from '../data/teamDirectory';
 
 export type FrontType = 'Mesa de Ayuda' | 'Soporte en Sitio';
@@ -325,11 +326,21 @@ export function synthesizeWeeklyReportData(
   const alertRows = tickets.filter(
     (t) => t.Estado_Ticket !== 'Cerrado' || t.Evidencia_Adjunta === 'No'
   );
+  const uniqueAlertRows = Array.from(
+    new Map(
+      alertRows.map((t) => [canonicalTicketKey(t.Ticket_ID, t.ID_Registro), t])
+    ).values()
+  );
 
   const formatIdList = (list: AuditTicket[], fallback: string) => {
     if (list.length === 0) return fallback;
-    const shown = list.slice(0, 4).map((t) => `#${t.Ticket_ID.replace(/^#/, '')}`);
-    return list.length > 4 ? `${shown.join(', ')} (+${list.length - 4})` : shown.join(', ');
+    const uniqueIds = Array.from(
+      new Set(list.map((t) => `#${t.Ticket_ID.replace(/^#/, '')}`))
+    );
+    const shown = uniqueIds.slice(0, 4);
+    return uniqueIds.length > 4
+      ? `${shown.join(', ')} (+${uniqueIds.length - 4})`
+      : shown.join(', ');
   };
 
   const mdaStrengths =
@@ -354,21 +365,21 @@ export function synthesizeWeeklyReportData(
         : 'Sin casos de Soporte en Sitio incluidos en la muestra evaluada.';
 
   const sitioGaps =
-    sitioBreaches.length > 0 || alertRows.length > 0
-      ? `Oportunidad de mejora en primera nota < 1 h (${sitioBreaches.length} brecha(s)) y cierre documental con evidencia adjunta (${alertRows.length} alerta(s) activa(s): ${formatIdList(alertRows, 'ninguna')}).`
+    sitioBreaches.length > 0 || uniqueAlertRows.length > 0
+      ? `Oportunidad de mejora en primera nota < 1 h (${sitioBreaches.length} brecha(s)) y cierre documental con evidencia adjunta (${uniqueAlertRows.length} alerta(s) activa(s): ${formatIdList(uniqueAlertRows, 'ninguna')}).`
       : sitioRows.length > 0
         ? 'Sin alertas de cierre ni brechas de tiempo en Soporte en Sitio.'
         : 'N/A en esta muestra.';
 
   const defaultNarrative =
-    tickets.length === 0
+    kpi.total === 0
       ? 'No se registran casos en el periodo filtrado para generar el resumen ejecutivo.'
-      : `Durante el periodo analizado se auditó una muestra de ${tickets.length} casos correspondientes a Mesa de Ayuda y Soporte en Sitio. Se registra un cumplimiento ANS de ${kpi.mdaPct.toFixed(1)}% en escalamiento de Mesa de Ayuda (≤ 15 min) y de ${kpi.sitioPct.toFixed(1)}% en primera respuesta de Soporte en Sitio (< 1 h), con ${kpi.plantillaPct.toFixed(1)}% de adherencia a plantillas estándar y ${kpi.alertas} alerta(s) activa(s) por cierre o evidencia pendiente.`;
+      : `Durante el periodo analizado se auditó una muestra de ${kpi.total} casos correspondientes a Mesa de Ayuda y Soporte en Sitio. Se registra un cumplimiento ANS de ${kpi.mdaPct.toFixed(1)}% en escalamiento de Mesa de Ayuda (≤ 15 min) y de ${kpi.sitioPct.toFixed(1)}% en primera respuesta de Soporte en Sitio (< 1 h), con ${kpi.plantillaPct.toFixed(1)}% de adherencia a plantillas estándar y ${kpi.alertas} alerta(s) activa(s) por cierre o evidencia pendiente.`;
 
   return {
     periodLabel,
     executiveNarrative: (customNarrative || '').trim() || defaultNarrative,
-    totalCases: tickets.length,
+    totalCases: kpi.total,
     mdaTotal: mdaRows.length,
     mdaHitCount: mdaHits.length,
     mdaPct: Math.round(kpi.mdaPct),
@@ -670,6 +681,11 @@ function round1(val: number): number {
   return Math.round(val * 10) / 10;
 }
 
+function canonicalTicketKey(ticketId: string, fallbackId: string): string {
+  const clean = (ticketId || '').replace(/^#+/, '').trim().toUpperCase();
+  return clean || fallbackId;
+}
+
 export function computeKpiSummary(tickets: AuditTicket[]): KpiSummary {
   if (tickets.length === 0) {
     return {
@@ -682,6 +698,10 @@ export function computeKpiSummary(tickets: AuditTicket[]): KpiSummary {
       avgQualityScore: 0,
     };
   }
+
+  const distinctTicketCount = new Set(
+    tickets.map((t) => canonicalTicketKey(t.Ticket_ID, t.ID_Registro))
+  ).size;
 
   const mdaTickets = tickets.filter((t) => t.Frente === 'Mesa de Ayuda');
   const sitioTickets = tickets.filter((t) => t.Frente === 'Soporte en Sitio');
@@ -700,15 +720,17 @@ export function computeKpiSummary(tickets: AuditTicket[]): KpiSummary {
   const ortografiaPct =
     (tickets.filter((t) => t.Ortografia_Coherencia === 'Cumple').length / tickets.length) * 100;
 
-  const alertas = tickets.filter(
-    (t) => t.Estado_Ticket !== 'Cerrado' || t.Evidencia_Adjunta === 'No'
-  ).length;
+  const alertas = new Set(
+    tickets
+      .filter((t) => t.Estado_Ticket !== 'Cerrado' || t.Evidencia_Adjunta === 'No')
+      .map((t) => canonicalTicketKey(t.Ticket_ID, t.ID_Registro))
+  ).size;
 
   const avgQualityScore =
     tickets.reduce((sum, t) => sum + t.Puntaje_Calidad, 0) / tickets.length;
 
   return {
-    total: tickets.length,
+    total: distinctTicketCount,
     mdaPct: round1(mdaPct),
     sitioPct: round1(sitioPct),
     plantillaPct: round1(plantillaPct),
@@ -802,8 +824,9 @@ export function buildLeaderboard(
 
   for (const t of filtered) {
     const rawName = front === 'Mesa de Ayuda' ? t.Analista_MDA : t.Tecnico_Sitio;
+    if (isPlaceholderPersonName(rawName)) continue;
     const cleanName = canonicalizePersonName(rawName);
-    if (!cleanName || cleanName === 'N/A' || cleanName === '-') continue;
+    if (!cleanName || isPlaceholderPersonName(cleanName)) continue;
     const key = getPersonGroupingKey(cleanName) || cleanName.toLowerCase();
     const bucket = grouped.get(key) || { displayName: cleanName, items: [] };
     if (findTeamMemberByName(cleanName)) {

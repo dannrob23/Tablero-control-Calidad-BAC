@@ -163,11 +163,36 @@ GUIA_NOMINA_IA = (
 )
 
 
+_ALIASES_PERSONA = {
+    "jhon": "johan",
+    "duban": "duvan",
+    "jeison": "yeison",
+}
+
+_NOMBRES_PLACEHOLDER = {
+    "",
+    "n a",
+    "na",
+    "sin asignar",
+    "mda colsof",
+    "mesa de ayuda",
+    "soporte en sitio",
+    "colsof",
+}
+
+
 def _normalizar_clave_persona(valor: str) -> str:
     txt = unicodedata.normalize("NFD", str(valor or ""))
     txt = "".join(c for c in txt if unicodedata.category(c) != "Mn").lower()
     txt = re.sub(r"[.,;:/\\_-]+", " ", txt)
-    return re.sub(r"\s+", " ", txt).strip()
+    base = re.sub(r"\s+", " ", txt).strip()
+    if not base:
+        return ""
+    return " ".join(_ALIASES_PERSONA.get(tok, tok) for tok in base.split(" "))
+
+
+def _es_nombre_placeholder(valor: Any) -> bool:
+    return _normalizar_clave_persona(str(valor or "")) in _NOMBRES_PLACEHOLDER
 
 
 def _canonicalizar_persona(nombre: Any, frente: str = "") -> str:
@@ -176,7 +201,7 @@ def _canonicalizar_persona(nombre: Any, frente: str = "") -> str:
         return "N/A" if limpio.upper() == "N/A" else (limpio or "N/A")
 
     clave = _normalizar_clave_persona(limpio)
-    if not clave or clave in {"n a", "na", "sin asignar"}:
+    if not clave or clave in _NOMBRES_PLACEHOLDER:
         return limpio
 
     pool = (
@@ -1508,7 +1533,7 @@ def aplicar_filtros_globales(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFra
         set(df["Analista_MDA"].dropna().astype(str).tolist())
         | set(df["Tecnico_Sitio"].dropna().astype(str).tolist())
     )
-    personal = [p for p in personal if p.strip() not in ("", "N/A", "-")]
+    personal = [p for p in personal if not _es_nombre_placeholder(p)]
     persona_sel = st.sidebar.selectbox("Analista / Técnico", ["Todos"] + personal)
 
     df_f = df.copy()
@@ -1540,8 +1565,14 @@ def aplicar_filtros_globales(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFra
     return df_f, df_prev
 
 
+def _clave_ticket_unico(df: pd.DataFrame) -> pd.Series:
+    tk = df["Ticket_ID"].fillna("").astype(str).str.lstrip("#").str.strip().str.upper()
+    fb = df["ID_Registro"].fillna("").astype(str).str.strip()
+    return tk.where(tk != "", fb)
+
+
 def resumir_kpis(df: pd.DataFrame) -> Dict[str, Any]:
-    """Calcula los 6 KPIs ejecutivos sobre un DataFrame dado."""
+    """Calcula los 6 KPIs ejecutivos sobre un DataFrame dado (deduplicando tickets duales MDA+Sitio)."""
     if df.empty:
         return {
             "total": 0,
@@ -1567,12 +1598,14 @@ def resumir_kpis(df: pd.DataFrame) -> Dict[str, Any]:
     )
     plantilla_pct = float((df["Uso_Plantilla"] == "Cumple").mean() * 100.0)
     ortografia_pct = float((df["Ortografia_Coherencia"] == "Cumple").mean() * 100.0)
-    alertas = int(
-        ((df["Estado_Ticket"] != "Cerrado") | (df["Evidencia_Adjunta"] == "No")).sum()
-    )
+
+    claves_ticket = _clave_ticket_unico(df)
+    total_unicos = int(claves_ticket.nunique())
+    mask_alertas = (df["Estado_Ticket"] != "Cerrado") | (df["Evidencia_Adjunta"] == "No")
+    alertas = int(claves_ticket[mask_alertas].nunique())
 
     return {
-        "total": int(len(df)),
+        "total": total_unicos,
         "mda_pct": round(mda_pct, 1),
         "sitio_pct": round(sitio_pct, 1),
         "plantilla_pct": round(plantilla_pct, 1),
@@ -1770,7 +1803,7 @@ def vista_tablero_ejecutivo(df: pd.DataFrame, df_prev: pd.DataFrame) -> None:
 
 def construir_ranking(df: pd.DataFrame, col_persona: str, col_ans: str, col_min: str) -> pd.DataFrame:
     """Genera tabla de ranking con Score Ponderado de Calidad y clasificación."""
-    sub = df[df[col_persona].notna() & (~df[col_persona].astype(str).isin(["", "N/A", "-"]))].copy()
+    sub = df[df[col_persona].notna() & (~df[col_persona].apply(_es_nombre_placeholder))].copy()
     if sub.empty:
         return pd.DataFrame()
     frente_hint = "Mesa de Ayuda" if col_persona == "Analista_MDA" else "Soporte en Sitio"
