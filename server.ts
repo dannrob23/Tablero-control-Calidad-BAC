@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import {
   getIsoWeekPeriod,
   normalizeEvaluatedTicket,
@@ -44,27 +44,42 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 async function generateWithModelFallback<T>(
-  fn: (model: string, extraConfig: Record<string, unknown>) => Promise<T>,
-  preferFast = false
+  fn: (
+    model: string,
+    generationConfig?: { thinking_level?: 'low' | 'medium' | 'high' }
+  ) => Promise<T>,
+  preferFast = true
 ): Promise<T> {
-  const models = preferFast
-    ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
-    : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  const attempts: Array<{
+    model: string;
+    generationConfig?: { thinking_level?: 'low' | 'medium' | 'high' };
+    delayMs: number;
+  }> = preferFast
+    ? [
+        { model: 'gemini-3.5-flash-lite', delayMs: 0 },
+        { model: 'gemini-3.5-flash-lite', delayMs: 1200 },
+        { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 1800 },
+      ]
+    : [
+        { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 0 },
+        { model: 'gemini-3.5-flash-lite', delayMs: 1000 },
+        { model: 'gemini-3.5-flash-lite', delayMs: 1500 },
+      ];
+
   let lastError: unknown;
-  for (let i = 0; i < models.length; i += 1) {
-    const model = models[i];
-    const extraConfig: Record<string, unknown> =
-      model === 'gemini-4-hydrogen'
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-        : {};
+  for (let i = 0; i < attempts.length; i += 1) {
+    const attempt = attempts[i];
+    if (attempt.delayMs > 0) {
+      await new Promise((r) => setTimeout(r, attempt.delayMs));
+    }
     try {
-      return await fn(model, extraConfig);
+      return await fn(attempt.model, attempt.generationConfig);
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (Object.keys(extraConfig).length > 0 && msg.toLowerCase().includes('thinking')) {
+      if (attempt.generationConfig && msg.toLowerCase().includes('thinking')) {
         try {
-          return await fn(model, {});
+          return await fn(attempt.model, undefined);
         } catch (retryErr) {
           lastError = retryErr;
         }
@@ -76,10 +91,9 @@ async function generateWithModelFallback<T>(
         errMsg.includes('429') ||
         errMsg.includes('404') ||
         errMsg.includes('400');
-      if (!retryable || i === models.length - 1) {
+      if (!retryable || i === attempts.length - 1) {
         throw lastError;
       }
-      await new Promise((r) => setTimeout(r, 400));
     }
   }
   throw lastError;
@@ -87,7 +101,7 @@ async function generateWithModelFallback<T>(
 
 async function runWithConcurrency<T>(
   tasks: Array<() => Promise<T>>,
-  concurrency = 3
+  concurrency = 2
 ): Promise<T[]> {
   const results = new Array<T>(tasks.length);
   let cursor = 0;
@@ -141,32 +155,65 @@ function formatGeminiError(error: unknown, fallback: string): { status: number; 
   return { status: 500, message: raw || fallback };
 }
 
-const MULTI_CASE_RESPONSE_SCHEMA = {
-  type: Type.OBJECT,
+const SINGLE_CASE_JSON_SCHEMA = {
+  type: 'object',
   properties: {
-    resumenMuestra: { type: Type.STRING },
+    ticketId: { type: 'string' },
+    fechaAuditoria: { type: 'string' },
+    sitioRegional: { type: 'string' },
+    frente: { type: 'string' },
+    responsable: { type: 'string' },
+    horaRecepcion: { type: 'string' },
+    horaAtencion: { type: 'string' },
+    usoPlantilla: { type: 'string' },
+    ortografiaCoherencia: { type: 'string' },
+    evidenciaAdjunta: { type: 'string' },
+    estadoTicket: { type: 'string' },
+    hallazgoDetalle: { type: 'string' },
+    accionRecomendada: { type: 'string' },
+    resumenEvaluacion: { type: 'string' },
+    plantillaGenerada: { type: 'string' },
+  },
+  required: [
+    'ticketId',
+    'frente',
+    'usoPlantilla',
+    'ortografiaCoherencia',
+    'evidenciaAdjunta',
+    'estadoTicket',
+    'hallazgoDetalle',
+    'accionRecomendada',
+    'resumenEvaluacion',
+    'plantillaGenerada',
+  ],
+};
+
+const MULTI_CASE_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    resumenMuestra: { type: 'string' },
     cases: {
-      type: Type.ARRAY,
+      type: 'array',
       items: {
-        type: Type.OBJECT,
+        type: 'object',
         properties: {
-          caseNumber: { type: Type.INTEGER },
-          paginaReferencia: { type: Type.STRING },
-          ticketId: { type: Type.STRING },
-          fechaAuditoria: { type: Type.STRING },
-          sitioRegional: { type: Type.STRING },
-          frente: { type: Type.STRING },
-          responsable: { type: Type.STRING },
-          horaRecepcion: { type: Type.STRING },
-          horaAtencion: { type: Type.STRING },
-          usoPlantilla: { type: Type.STRING },
-          ortografiaCoherencia: { type: Type.STRING },
-          evidenciaAdjunta: { type: Type.STRING },
-          estadoTicket: { type: Type.STRING },
-          hallazgoDetalle: { type: Type.STRING },
-          accionRecomendada: { type: Type.STRING },
-          resumenEvaluacion: { type: Type.STRING },
-          plantillaGenerada: { type: Type.STRING },
+          caseNumber: { type: 'integer' },
+          paginaReferencia: { type: 'string' },
+          ticketId: { type: 'string' },
+          fechaAuditoria: { type: 'string' },
+          sitioRegional: { type: 'string' },
+          frente: { type: 'string' },
+          responsable: { type: 'string' },
+          horaRecepcion: { type: 'string' },
+          horaAtencion: { type: 'string' },
+          usoPlantilla: { type: 'string' },
+          ortografiaCoherencia: { type: 'string' },
+          evidenciaAdjunta: { type: 'string' },
+          estadoTicket: { type: 'string' },
+          hallazgoDetalle: { type: 'string' },
+          accionRecomendada: { type: 'string' },
+          resumenEvaluacion: { type: 'string' },
+          plantillaGenerada: { type: 'string' },
         },
         required: [
           'ticketId',
@@ -184,6 +231,51 @@ const MULTI_CASE_RESPONSE_SCHEMA = {
     },
   },
   required: ['resumenMuestra', 'cases'],
+};
+
+const INGEST_REPORT_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    executiveSummary: { type: 'string' },
+    tickets: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          ticketId: { type: 'string' },
+          fechaAuditoria: { type: 'string' },
+          sitioRegional: { type: 'string' },
+          frente: { type: 'string' },
+          responsable: { type: 'string' },
+          horaRecepcion: { type: 'string' },
+          horaAtencion: { type: 'string' },
+          usoPlantilla: { type: 'string' },
+          ortografiaCoherencia: { type: 'string' },
+          evidenciaAdjunta: { type: 'string' },
+          estadoTicket: { type: 'string' },
+          hallazgoDetalle: { type: 'string' },
+          accionRecomendada: { type: 'string' },
+          plantillaGenerada: { type: 'string' },
+        },
+        required: ['ticketId', 'frente', 'responsable'],
+      },
+    },
+    actionPlans: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          frente: { type: 'string' },
+          hallazgoAsociado: { type: 'string' },
+          accionCorrectiva: { type: 'string' },
+          responsable: { type: 'string' },
+          fechaCompromiso: { type: 'string' },
+        },
+        required: ['frente', 'hallazgoAsociado', 'accionCorrectiva', 'responsable'],
+      },
+    },
+  },
+  required: ['executiveSummary', 'tickets', 'actionPlans'],
 };
 
 function mapNormalizedMultiCases(
@@ -252,26 +344,26 @@ ${opts.extraTextContext ? `\nTexto complementario del Word:\n${opts.extraTextCon
 ${opts.frontHint ? `Sugerencia de frente: ${opts.frontHint}` : ''}
 ${opts.auditorNotes ? `Notas del auditor: ${opts.auditorNotes}` : ''}`;
 
-  const parts: Array<
-    | { inlineData: { mimeType: string; data: string } }
-    | { text: string }
-  > = opts.images.map((img) => ({
-    inlineData: {
-      mimeType: img.mimeType,
+  const inputBlocks = [
+    ...opts.images.map((img) => ({
+      type: 'image' as const,
+      mime_type: img.mimeType,
       data: img.base64,
-    },
-  }));
-  parts.push({ text: prompt });
+    })),
+    { type: 'text' as const, text: prompt },
+  ];
 
-  const response = await generateWithModelFallback(
-    (model, extraConfig) =>
-      ai.models.generateContent({
+  const interaction = await generateWithModelFallback(
+    (model, generationConfig) =>
+      ai.interactions.create({
         model,
-        contents: { parts },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
-          ...extraConfig,
+        input: inputBlocks,
+        store: false,
+        ...(generationConfig ? { generation_config: generationConfig } : {}),
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: MULTI_CASE_JSON_SCHEMA,
         },
       }),
     true
@@ -280,7 +372,7 @@ ${opts.auditorNotes ? `Notas del auditor: ${opts.auditorNotes}` : ''}`;
   const parsed = safeParseAiJson<{
     resumenMuestra?: string;
     cases?: unknown[];
-  }>(response.text);
+  }>(interaction.output_text);
   const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
   const cases = mapNormalizedMultiCases(
     rawCases,
@@ -355,20 +447,24 @@ ${opts.text.slice(0, 28000)}`;
     );
   } else {
     const ai = getGeminiClient();
-    const response = await generateWithModelFallback(
-      (model, extraConfig) =>
-        ai.models.generateContent({
+    const interaction = await generateWithModelFallback(
+      (model, generationConfig) =>
+        ai.interactions.create({
           model,
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
-            ...extraConfig,
+          input: prompt,
+          store: false,
+          ...(generationConfig ? { generation_config: generationConfig } : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: MULTI_CASE_JSON_SCHEMA,
           },
         }),
       true
     );
-    parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(response.text);
+    parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(
+      interaction.output_text
+    );
   }
 
   const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
@@ -412,62 +508,32 @@ ${OFFICIAL_ROSTER_GUIDE}
 ${frontHint ? `Sugerencia de frente del auditor: ${frontHint}` : ''}
 ${auditorNotes ? `Notas adicionales del auditor: ${auditorNotes}` : ''}`;
 
-      const response = await generateWithModelFallback(
-        (model, extraConfig) =>
-          ai.models.generateContent({
+      const interaction = await generateWithModelFallback(
+        (model, generationConfig) =>
+          ai.interactions.create({
             model,
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: validMime,
-                    data: cleanBase64,
-                  },
-                },
-                { text: prompt },
-              ],
-            },
-            config: {
-              responseMimeType: 'application/json',
-              ...extraConfig,
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  ticketId: { type: Type.STRING },
-                  fechaAuditoria: { type: Type.STRING },
-                  sitioRegional: { type: Type.STRING },
-                  frente: { type: Type.STRING },
-                  responsable: { type: Type.STRING },
-                  horaRecepcion: { type: Type.STRING },
-                  horaAtencion: { type: Type.STRING },
-                  usoPlantilla: { type: Type.STRING },
-                  ortografiaCoherencia: { type: Type.STRING },
-                  evidenciaAdjunta: { type: Type.STRING },
-                  estadoTicket: { type: Type.STRING },
-                  hallazgoDetalle: { type: Type.STRING },
-                  accionRecomendada: { type: Type.STRING },
-                  resumenEvaluacion: { type: Type.STRING },
-                  plantillaGenerada: { type: Type.STRING },
-                },
-                required: [
-                  'ticketId',
-                  'frente',
-                  'usoPlantilla',
-                  'ortografiaCoherencia',
-                  'evidenciaAdjunta',
-                  'estadoTicket',
-                  'hallazgoDetalle',
-                  'accionRecomendada',
-                  'resumenEvaluacion',
-                  'plantillaGenerada',
-                ],
+            input: [
+              {
+                type: 'image',
+                mime_type: validMime,
+                data: cleanBase64,
               },
+              { type: 'text', text: prompt },
+            ],
+            store: false,
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: SINGLE_CASE_JSON_SCHEMA,
             },
           }),
         true
       );
 
-      const parsed = safeParseAiJson<Record<string, unknown>>(response.text) as Record<string, string>;
+      const parsed = safeParseAiJson<Record<string, unknown>>(
+        interaction.output_text
+      ) as Record<string, string>;
       const ticket = normalizeEvaluatedTicket(parsed, 'screenshot_ai', 'SCR');
 
       res.json({
@@ -515,74 +581,32 @@ ${OFFICIAL_ROSTER_GUIDE}
 ${frontHint ? `Sugerencia general de frente del auditor: ${frontHint}` : ''}
 ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
 
-      const response = await generateWithModelFallback(
-        (model, extraConfig) =>
-          ai.models.generateContent({
+      const interaction = await generateWithModelFallback(
+        (model, generationConfig) =>
+          ai.interactions.create({
             model,
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: 'application/pdf',
-                    data: cleanBase64,
-                  },
-                },
-                { text: prompt },
-              ],
-            },
-            config: {
-              responseMimeType: 'application/json',
-              ...extraConfig,
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  resumenMuestra: { type: Type.STRING },
-                  cases: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        caseNumber: { type: Type.INTEGER },
-                        paginaReferencia: { type: Type.STRING },
-                        ticketId: { type: Type.STRING },
-                        fechaAuditoria: { type: Type.STRING },
-                        sitioRegional: { type: Type.STRING },
-                        frente: { type: Type.STRING },
-                        responsable: { type: Type.STRING },
-                        horaRecepcion: { type: Type.STRING },
-                        horaAtencion: { type: Type.STRING },
-                        usoPlantilla: { type: Type.STRING },
-                        ortografiaCoherencia: { type: Type.STRING },
-                        evidenciaAdjunta: { type: Type.STRING },
-                        estadoTicket: { type: Type.STRING },
-                        hallazgoDetalle: { type: Type.STRING },
-                        accionRecomendada: { type: Type.STRING },
-                        resumenEvaluacion: { type: Type.STRING },
-                        plantillaGenerada: { type: Type.STRING },
-                      },
-                      required: [
-                        'ticketId',
-                        'frente',
-                        'usoPlantilla',
-                        'ortografiaCoherencia',
-                        'evidenciaAdjunta',
-                        'estadoTicket',
-                        'hallazgoDetalle',
-                        'accionRecomendada',
-                        'resumenEvaluacion',
-                        'plantillaGenerada',
-                      ],
-                    },
-                  },
-                },
-                required: ['resumenMuestra', 'cases'],
+            input: [
+              {
+                type: 'document',
+                mime_type: 'application/pdf',
+                data: cleanBase64,
               },
+              { type: 'text', text: prompt },
+            ],
+            store: false,
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: MULTI_CASE_JSON_SCHEMA,
             },
           }),
         true
       );
 
-      const parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(response.text);
+      const parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(
+        interaction.output_text
+      );
       const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
 
       const cases = rawCases.map((rawItem: unknown, idx: number) => {
@@ -699,7 +723,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         );
       }
 
-      const chunkResults = await runWithConcurrency(chunkTasks, 3);
+      const chunkResults = await runWithConcurrency(chunkTasks, 2);
       const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
       const summaries: string[] = [];
 
@@ -852,7 +876,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
           );
         }
 
-        const chunkResults = await runWithConcurrency(wordTasks, 3);
+        const chunkResults = await runWithConcurrency(wordTasks, 2);
         const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
         const summaries: string[] = [];
         for (const chunkRes of chunkResults) {
@@ -975,61 +999,22 @@ ${reportText.slice(0, 30000)}`;
         );
       } else {
         const ai = getGeminiClient();
-        const response = await generateWithModelFallback((model, extraConfig) =>
-          ai.models.generateContent({
-            model,
-            contents: prompt,
-            config: {
-              responseMimeType: 'application/json',
-              ...extraConfig,
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  executiveSummary: { type: Type.STRING },
-                  tickets: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        ticketId: { type: Type.STRING },
-                        fechaAuditoria: { type: Type.STRING },
-                        sitioRegional: { type: Type.STRING },
-                        frente: { type: Type.STRING },
-                        responsable: { type: Type.STRING },
-                        horaRecepcion: { type: Type.STRING },
-                        horaAtencion: { type: Type.STRING },
-                        usoPlantilla: { type: Type.STRING },
-                        ortografiaCoherencia: { type: Type.STRING },
-                        evidenciaAdjunta: { type: Type.STRING },
-                        estadoTicket: { type: Type.STRING },
-                        hallazgoDetalle: { type: Type.STRING },
-                        accionRecomendada: { type: Type.STRING },
-                        plantillaGenerada: { type: Type.STRING },
-                      },
-                      required: ['ticketId', 'frente', 'responsable'],
-                    },
-                  },
-                  actionPlans: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        frente: { type: Type.STRING },
-                        hallazgoAsociado: { type: Type.STRING },
-                        accionCorrectiva: { type: Type.STRING },
-                        responsable: { type: Type.STRING },
-                        fechaCompromiso: { type: Type.STRING },
-                      },
-                      required: ['frente', 'hallazgoAsociado', 'accionCorrectiva', 'responsable'],
-                    },
-                  },
-                },
-                required: ['executiveSummary', 'tickets', 'actionPlans'],
+        const interaction = await generateWithModelFallback(
+          (model, generationConfig) =>
+            ai.interactions.create({
+              model,
+              input: prompt,
+              store: false,
+              ...(generationConfig ? { generation_config: generationConfig } : {}),
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: INGEST_REPORT_JSON_SCHEMA,
               },
-            },
-          })
+            }),
+          true
         );
-        parsed = safeParseAiJson<Record<string, unknown>>(response.text);
+        parsed = safeParseAiJson<Record<string, unknown>>(interaction.output_text);
       }
       const rawTickets = Array.isArray(parsed.tickets) ? parsed.tickets : [];
       const rawPlans = Array.isArray(parsed.actionPlans) ? parsed.actionPlans : [];

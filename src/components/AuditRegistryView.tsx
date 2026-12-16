@@ -793,7 +793,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
 
         let completedChunks = 0;
         let nextChunkCursor = 0;
-        const concurrency = Math.min(3, totalChunks);
+        const concurrency = Math.min(2, totalChunks);
 
         setEvalProgressMsg(
           `Analizando ${totalImages} capturas en paralelo (${totalChunks} ${totalChunks === 1 ? 'bloque' : 'bloques'})...`

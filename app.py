@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import re
+import time as _time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -880,7 +881,9 @@ horaRecepcion (HH:MM), horaAtencion (HH:MM), usoPlantilla, ortografiaCoherencia,
 hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada."""
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
+    for intento, modelo in enumerate(("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen")):
+        if intento > 0:
+            _time.sleep(1.5 * intento)
         try:
             resp = client.models.generate_content(
                 model=modelo,
@@ -931,7 +934,9 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
     pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
+    for intento, modelo in enumerate(("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen")):
+        if intento > 0:
+            _time.sleep(1.5 * intento)
         try:
             resp = client.models.generate_content(
                 model=modelo,
@@ -1093,7 +1098,9 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
     contents: List[Any] = partes_img + [prompt]
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
+    for intento, modelo in enumerate(("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen")):
+        if intento > 0:
+            _time.sleep(1.5 * intento)
         try:
             resp = cli.models.generate_content(
                 model=modelo,
@@ -1142,7 +1149,7 @@ def evaluar_imagenes_lote_gemini(
         )
 
     resultados_por_bloque: List[Optional[Dict[str, Any]]] = [None] * total_bloques
-    max_workers = min(3, total_bloques)
+    max_workers = min(2, total_bloques)
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futuros = {
             pool.submit(
