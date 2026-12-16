@@ -304,4 +304,72 @@ test('synthesizeWeeklyReportData aggregates official Colsof report KPIs, finding
   assert.equal(custom.executiveNarrative, 'Resumen personalizado de comité.');
 });
 
+import { canonicalizePersonName, findTeamMemberByName } from '../data/teamDirectory';
+import { filterTickets } from './itsmAnalytics';
+
+test('findTeamMemberByName and buildLeaderboard unify David Dabinson variants into a single ranking row', () => {
+  const variants = [
+    'David dabinson',
+    'David Dabinson Cárdenas',
+    'David Dabinson Cárdenas Amaris',
+    'Cárdenas Amaris, David Dabinson',
+    'David  Dabinson   Amaris',
+    'Dabinson',
+  ];
+  for (const variant of variants) {
+    const match = findTeamMemberByName(variant);
+    assert.equal(match?.name, 'David Dabinson Cardenas Amaris', `Failed on: ${variant}`);
+    assert.equal(canonicalizePersonName(variant), 'David Dabinson Cardenas Amaris');
+  }
+
+  const baseTicket = (id: string, tecnico: string, score: number): AuditTicket => ({
+    ID_Registro: id,
+    Fecha_Auditoria: '2026-12-10',
+    Semana_Periodo: '2026-S50',
+    Ticket_ID: `INC-${id}`,
+    Sitio_Regional: 'Bogotá - Sede Central',
+    Frente: 'Soporte en Sitio',
+    Analista_MDA: 'N/A',
+    Hora_Recepcion: '08:00',
+    Hora_Escalamiento_MDA: '',
+    Minutos_Escalamiento: null,
+    Cumple_MDA_15m: null,
+    Tecnico_Sitio: tecnico,
+    Hora_Primera_Nota_Sitio: '08:30',
+    Minutos_Respuesta_Sitio: 30,
+    Cumple_Sitio_1h: true,
+    Uso_Plantilla: 'Cumple',
+    Ortografia_Coherencia: 'Cumple',
+    Evidencia_Adjunta: 'Sí',
+    Estado_Ticket: 'Cerrado',
+    Puntaje_Calidad: score,
+    Hallazgo_Detalle: '',
+    Accion_Recomendada: '',
+  });
+
+  const duplicateSamples: AuditTicket[] = [
+    baseTicket('D1', 'David Dabinson Cardenas Amaris', 100),
+    baseTicket('D2', 'David Dabinson Cárdenas Amaris', 80),
+    baseTicket('D3', 'David dabinson', 90),
+    baseTicket('C1', 'Pedro Pérez', 100),
+    baseTicket('C2', 'pedro  perez', 80),
+  ];
+
+  const board = buildLeaderboard(duplicateSamples, 'Soporte en Sitio');
+  assert.equal(board.length, 2);
+  const davidRow = board.find((r) => r.person === 'David Dabinson Cardenas Amaris');
+  assert.ok(davidRow);
+  assert.equal(davidRow.tickets, 3);
+  assert.equal(davidRow.weightedScore, 90);
+
+  const filtered = filterTickets(duplicateSamples, {
+    dateStart: '',
+    dateEnd: '',
+    week: 'Todas',
+    regional: 'Todos',
+    front: 'Todos',
+    person: 'David Dabinson Cardenas Amaris',
+  });
+  assert.equal(filtered.length, 3);
+});
 

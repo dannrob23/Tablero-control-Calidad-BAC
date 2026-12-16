@@ -15,6 +15,7 @@ import io
 import json
 import re
 import time as _time
+import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -160,6 +161,72 @@ GUIA_NOMINA_IA = (
     "Mesa de Ayuda: " + ", ".join(PERSONAL_MESA_AYUDA) + ". "
     "Soporte en Sitio: " + ", ".join(PERSONAL_SOPORTE_SITIO) + "."
 )
+
+
+def _normalizar_clave_persona(valor: str) -> str:
+    txt = unicodedata.normalize("NFD", str(valor or ""))
+    txt = "".join(c for c in txt if unicodedata.category(c) != "Mn").lower()
+    txt = re.sub(r"[.,;:/\\_-]+", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _canonicalizar_persona(nombre: Any, frente: str = "") -> str:
+    limpio = re.sub(r"\s+", " ", str(nombre or "")).strip()
+    if not limpio or limpio.upper() == "N/A" or limpio == "-":
+        return "N/A" if limpio.upper() == "N/A" else (limpio or "N/A")
+
+    clave = _normalizar_clave_persona(limpio)
+    if not clave or clave in {"n a", "na", "sin asignar"}:
+        return limpio
+
+    pool = (
+        PERSONAL_MESA_AYUDA
+        if frente == "Mesa de Ayuda"
+        else (PERSONAL_SOPORTE_SITIO if frente == "Soporte en Sitio" else PERSONAL_MESA_AYUDA + PERSONAL_SOPORTE_SITIO)
+    )
+    if not pool:
+        pool = PERSONAL_MESA_AYUDA + PERSONAL_SOPORTE_SITIO
+
+    for cand in pool:
+        if _normalizar_clave_persona(cand) == clave:
+            return cand
+
+    if len(clave) >= 5:
+        sub_hits = [
+            cand for cand in pool
+            if clave in _normalizar_clave_persona(cand) or _normalizar_clave_persona(cand) in clave
+        ]
+        if len(sub_hits) == 1:
+            return sub_hits[0]
+
+    target_tokens = [t for t in clave.split(" ") if len(t) >= 2]
+    if target_tokens:
+        scored: List[Tuple[int, int, str]] = []
+        for cand in pool:
+            cand_tokens = [t for t in _normalizar_clave_persona(cand).split(" ") if len(t) >= 2]
+            hits = 0
+            for tt in target_tokens:
+                if any(
+                    ct == tt or (len(tt) >= 4 and len(ct) >= 4 and (ct.startswith(tt) or tt.startswith(ct)))
+                    for ct in cand_tokens
+                ):
+                    hits += 1
+            if hits > 0:
+                scored.append((hits, -len(cand_tokens), cand))
+
+        if scored:
+            if len(target_tokens) >= 2:
+                full = [s for s in scored if s[0] == len(target_tokens)]
+                if full:
+                    full.sort(reverse=True)
+                    return full[0][2]
+                scored.sort(reverse=True)
+                if scored[0][0] >= 2 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+                    return scored[0][2]
+            elif len(target_tokens[0]) >= 4 and len(scored) == 1:
+                return scored[0][2]
+
+    return limpio
 
 
 # ==============================================================================
@@ -471,6 +538,18 @@ def _normalizar_dataframes(
             df_aud[col_num] = pd.to_numeric(df_aud[col_num], errors="coerce")
         df_aud["Cumple_MDA_15m"] = df_aud["Cumple_MDA_15m"].apply(a_booleano)
         df_aud["Cumple_Sitio_1h"] = df_aud["Cumple_Sitio_1h"].apply(a_booleano)
+        df_aud["Analista_MDA"] = df_aud.apply(
+            lambda r: _canonicalizar_persona(r.get("Analista_MDA"), "Mesa de Ayuda")
+            if r.get("Frente") == "Mesa de Ayuda"
+            else "N/A",
+            axis=1,
+        )
+        df_aud["Tecnico_Sitio"] = df_aud.apply(
+            lambda r: _canonicalizar_persona(r.get("Tecnico_Sitio"), "Soporte en Sitio")
+            if r.get("Frente") == "Soporte en Sitio"
+            else "N/A",
+            axis=1,
+        )
 
     if not df_plan.empty:
         df_plan["Fecha_Creacion"] = pd.to_datetime(
@@ -1691,19 +1770,26 @@ def vista_tablero_ejecutivo(df: pd.DataFrame, df_prev: pd.DataFrame) -> None:
 
 def construir_ranking(df: pd.DataFrame, col_persona: str, col_ans: str, col_min: str) -> pd.DataFrame:
     """Genera tabla de ranking con Score Ponderado de Calidad y clasificación."""
-    sub = df[df[col_persona].notna() & (~df[col_persona].astype(str).isin(["", "N/A", "-"]))]
+    sub = df[df[col_persona].notna() & (~df[col_persona].astype(str).isin(["", "N/A", "-"]))].copy()
     if sub.empty:
         return pd.DataFrame()
+    frente_hint = "Mesa de Ayuda" if col_persona == "Analista_MDA" else "Soporte en Sitio"
+    sub[col_persona] = sub[col_persona].apply(lambda x: _canonicalizar_persona(x, frente_hint))
+    sub["_key_persona"] = sub[col_persona].apply(_normalizar_clave_persona)
     tabla = (
-        sub.groupby(col_persona, as_index=False)
+        sub.groupby("_key_persona", as_index=False)
         .agg(
-            Tickets=("ID_Registro", "count"),
-            Tiempo_Prom_Min=(col_min, "mean"),
-            Cumplimiento_ANS_Pct=(col_ans, lambda s: float(s.fillna(False).mean() * 100)),
-            Plantilla_Pct=("Uso_Plantilla", lambda s: float((s == "Cumple").mean() * 100)),
-            Ortografia_Pct=("Ortografia_Coherencia", lambda s: float((s == "Cumple").mean() * 100)),
-            Score_Calidad=("Puntaje_Calidad", "mean"),
+            **{
+                col_persona: (col_persona, "first"),
+                "Tickets": ("ID_Registro", "count"),
+                "Tiempo_Prom_Min": (col_min, "mean"),
+                "Cumplimiento_ANS_Pct": (col_ans, lambda s: float(s.fillna(False).mean() * 100)),
+                "Plantilla_Pct": ("Uso_Plantilla", lambda s: float((s == "Cumple").mean() * 100)),
+                "Ortografia_Pct": ("Ortografia_Coherencia", lambda s: float((s == "Cumple").mean() * 100)),
+                "Score_Calidad": ("Puntaje_Calidad", "mean"),
+            }
         )
+        .drop(columns=["_key_persona"])
         .sort_values(["Score_Calidad", "Cumplimiento_ANS_Pct"], ascending=False)
         .round(1)
     )
@@ -1968,7 +2054,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                         f_str_ev = str(ev_res.get("fechaAuditoria") or date.today().isoformat())[:10]
                         f_dt_ev = pd.to_datetime(f_str_ev, errors="coerce")
                         f_date_ev = f_dt_ev.date() if pd.notna(f_dt_ev) else date.today()
-                        resp_ev = str(ev_res.get("responsable") or "Sin Asignar")
+                        resp_ev = _canonicalizar_persona(ev_res.get("responsable") or "Sin Asignar", f_ev)
                         filas_a_guardar.append({
                             "ID_Registro": f"AUD-SCR-{uuid.uuid4().hex[:6].upper()}",
                             "Fecha_Auditoria": f_date_ev.isoformat(),
@@ -2067,7 +2153,7 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                         ev = item.get("evidenciaAdjunta") if item.get("evidenciaAdjunta") in OPCIONES_EVIDENCIA else "Sí"
                         et = item.get("estadoTicket") if item.get("estadoTicket") in OPCIONES_ESTADO_TICKET else "Cerrado"
                         sc = calcular_puntaje_calidad(f_r, cm, cs, up, oc, ev)
-                        resp_r = str(item.get("responsable") or "Sin Asignar")
+                        resp_r = _canonicalizar_persona(item.get("responsable") or "Sin Asignar", f_r)
                         filas_inf.append({
                             "ID_Registro": f"AUD-INF-{uuid.uuid4().hex[:6].upper()}",
                             "Fecha_Auditoria": str(item.get("fechaAuditoria") or date.today().isoformat())[:10],

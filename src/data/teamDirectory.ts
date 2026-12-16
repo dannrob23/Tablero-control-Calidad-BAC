@@ -226,23 +226,95 @@ export const SITE_REGIONAL_OPTIONS = [
   'Centro de Copiado',
 ];
 
-function stripAccents(value: string): string {
-  return value
+export function normalizePersonKey(value: string): string {
+  return (value || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/[.,;:/\\_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
-export function findTeamMemberByName(rawName: string): TeamMember | undefined {
-  const target = stripAccents(rawName);
-  if (!target) return undefined;
-  return TEAM_DIRECTORY.find((m) => {
-    const candidate = stripAccents(m.name);
-    return (
-      candidate === target ||
-      candidate.includes(target) ||
-      target.includes(candidate)
-    );
+function getTokens(normalized: string): string[] {
+  return normalized.split(' ').filter((t) => t.length >= 2);
+}
+
+function tokenMatchesCandidate(targetToken: string, candidateTokens: string[]): boolean {
+  return candidateTokens.some((ct) => {
+    if (ct === targetToken) return true;
+    if (targetToken.length >= 4 && ct.length >= 4) {
+      return ct.startsWith(targetToken) || targetToken.startsWith(ct);
+    }
+    return false;
   });
+}
+
+export function findTeamMemberByName(rawName: string): TeamMember | undefined {
+  const target = normalizePersonKey(rawName);
+  if (!target || target === 'n a' || target === 'na' || target === 'sin asignar') {
+    return undefined;
+  }
+
+  // 1. Exact normalized match
+  const exact = TEAM_DIRECTORY.find((m) => normalizePersonKey(m.name) === target);
+  if (exact) return exact;
+
+  // 2. Clean substring match (e.g. missing last surname)
+  if (target.length >= 5) {
+    const substrMatches = TEAM_DIRECTORY.filter((m) => {
+      const candidate = normalizePersonKey(m.name);
+      return candidate.includes(target) || target.includes(candidate);
+    });
+    if (substrMatches.length === 1) return substrMatches[0];
+  }
+
+  // 3. Token-overlap matching (handles reordered names, missing middle names/surnames, accented vs unaccented)
+  const targetTokens = getTokens(target);
+  if (targetTokens.length === 0) return undefined;
+
+  const scored = TEAM_DIRECTORY.map((member) => {
+    const candidateTokens = getTokens(normalizePersonKey(member.name));
+    const hits = targetTokens.filter((tt) => tokenMatchesCandidate(tt, candidateTokens)).length;
+    return { member, hits, candidateLen: candidateTokens.length };
+  }).filter((item) => item.hits > 0);
+
+  if (scored.length === 0) return undefined;
+
+  if (targetTokens.length >= 2) {
+    // Prefer candidates matching all target tokens
+    const fullMatches = scored.filter((s) => s.hits === targetTokens.length);
+    if (fullMatches.length === 1) return fullMatches[0].member;
+    if (fullMatches.length > 1) {
+      fullMatches.sort((a, b) => a.candidateLen - b.candidateLen);
+      return fullMatches[0].member;
+    }
+
+    // Otherwise require at least 2 matching tokens and a unique best score
+    scored.sort((a, b) => b.hits - a.hits || a.candidateLen - b.candidateLen);
+    if (scored[0].hits >= 2 && (scored.length === 1 || scored[0].hits > scored[1].hits)) {
+      return scored[0].member;
+    }
+    return undefined;
+  }
+
+  // Single token >= 4 chars: match only if it uniquely identifies one team member (e.g. "Dabinson")
+  if (targetTokens[0].length >= 4 && scored.length === 1) {
+    return scored[0].member;
+  }
+  return undefined;
+}
+
+export function canonicalizePersonName(rawName: string): string {
+  const cleaned = (rawName || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned.toUpperCase() === 'N/A' || cleaned === '-') {
+    return cleaned ? (cleaned.toUpperCase() === 'N/A' ? 'N/A' : cleaned) : 'N/A';
+  }
+  const matched = findTeamMemberByName(cleaned);
+  return matched ? matched.name : cleaned;
+}
+
+export function getPersonGroupingKey(rawName: string): string {
+  const matched = findTeamMemberByName(rawName);
+  return normalizePersonKey(matched ? matched.name : rawName);
 }

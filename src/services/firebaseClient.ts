@@ -21,11 +21,16 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { canonicalizePersonName } from '../data/teamDirectory';
 import type {
   ActionPlan,
   ActionStatus,
+  AuditSourceType,
   AuditTicket,
+  EvidenceStatus,
   IngestedReport,
+  SpellingQuality,
+  TemplateCompliance,
   TicketStatus,
 } from '../utils/itsmAnalytics';
 
@@ -37,10 +42,47 @@ const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
 googleProvider.addScope('https://www.googleapis.com/auth/drive.file');
 
-let cachedSheetsAccessToken: string | null = null;
+const SHEETS_TOKEN_STORAGE_KEY = 'itsm_gsheets_oauth_v1';
+const SHEETS_TOKEN_TTL_MS = 50 * 60 * 1000;
+
+let cachedSheetsAccessToken: string | null = (() => {
+  try {
+    const raw = sessionStorage.getItem(SHEETS_TOKEN_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: string; expiresAt?: number };
+    if (parsed?.token && typeof parsed.expiresAt === 'number' && parsed.expiresAt > Date.now()) {
+      return parsed.token;
+    }
+    sessionStorage.removeItem(SHEETS_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore sessionStorage unavailable
+  }
+  return null;
+})();
+
+function persistSheetsToken(token: string | null): void {
+  cachedSheetsAccessToken = token;
+  try {
+    if (token) {
+      sessionStorage.setItem(
+        SHEETS_TOKEN_STORAGE_KEY,
+        JSON.stringify({ token, expiresAt: Date.now() + SHEETS_TOKEN_TTL_MS })
+      );
+    } else {
+      sessionStorage.removeItem(SHEETS_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota
+  }
+}
+
+export function clearSheetsAccessToken(): void {
+  persistSheetsToken(null);
+}
+
 onAuthStateChanged(auth, (currentUser) => {
   if (!currentUser) {
-    cachedSheetsAccessToken = null;
+    persistSheetsToken(null);
   }
 });
 
@@ -112,7 +154,7 @@ export async function signInWithGooglePopup() {
   const result = await signInWithPopup(auth, googleProvider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
-    cachedSheetsAccessToken = credential.accessToken;
+    persistSheetsToken(credential.accessToken);
   }
   return result;
 }
@@ -124,16 +166,29 @@ export async function requestGoogleSheetsAccess(): Promise<string> {
   if (!credential?.accessToken) {
     throw new Error('No se obtuvo el permiso de Google Sheets. Intenta autorizar nuevamente.');
   }
-  cachedSheetsAccessToken = credential.accessToken;
+  persistSheetsToken(credential.accessToken);
   return credential.accessToken;
 }
 
 export function getSheetsAccessToken(): string | null {
+  if (!cachedSheetsAccessToken) return null;
+  try {
+    const raw = sessionStorage.getItem(SHEETS_TOKEN_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { token?: string; expiresAt?: number };
+      if (typeof parsed.expiresAt === 'number' && parsed.expiresAt <= Date.now()) {
+        persistSheetsToken(null);
+        return null;
+      }
+    }
+  } catch {
+    // fallback to in-memory token
+  }
   return cachedSheetsAccessToken;
 }
 
 export async function signOutFirebase() {
-  cachedSheetsAccessToken = null;
+  persistSheetsToken(null);
   return signOut(auth);
 }
 
@@ -165,42 +220,101 @@ function ensureWeekStr(raw: string, fallbackDate: string): string {
   return `${d.getUTCFullYear()}-S${String(weekNo).padStart(2, '0')}`;
 }
 
+function coerceTemplateCompliance(val: unknown): TemplateCompliance {
+  if (val === 'Parcial' || val === 'No Cumple' || val === 'Cumple') return val;
+  const s = String(val ?? '').toLowerCase();
+  if (s.includes('parcial')) return 'Parcial';
+  if (s.includes('no')) return 'No Cumple';
+  return 'Cumple';
+}
+
+function coerceSpellingQuality(val: unknown): SpellingQuality {
+  if (val === 'Cumple' || val === 'Con Observaciones' || val === 'No Cumple') return val;
+  const s = String(val ?? '').toLowerCase();
+  if (s.includes('observ')) return 'Con Observaciones';
+  if (s.includes('no')) return 'No Cumple';
+  return 'Cumple';
+}
+
+function coerceEvidenceStatus(val: unknown): EvidenceStatus {
+  if (val === 'Sí' || val === 'No' || val === 'N/A') return val;
+  const s = String(val ?? '').trim().toLowerCase();
+  if (s === 'no') return 'No';
+  if (s === 'n/a' || s === 'na') return 'N/A';
+  return 'Sí';
+}
+
+function coerceTicketStatus(val: unknown): TicketStatus {
+  if (val === 'Abierto' || val === 'En espera' || val === 'Cerrado') return val;
+  const s = String(val ?? '').toLowerCase();
+  if (s.includes('abierto')) return 'Abierto';
+  if (s.includes('espera')) return 'En espera';
+  return 'Cerrado';
+}
+
+function coerceSourceType(val: unknown): AuditSourceType {
+  if (
+    val === 'manual' ||
+    val === 'csv_excel' ||
+    val === 'report_ai' ||
+    val === 'screenshot_ai' ||
+    val === 'demo_seed'
+  ) {
+    return val;
+  }
+  return 'manual';
+}
+
+function coerceActionStatus(val: unknown): ActionStatus {
+  if (val === 'Pendiente' || val === 'En Proceso' || val === 'Cerrada') return val;
+  const s = String(val ?? '').toLowerCase();
+  if (s.includes('proceso')) return 'En Proceso';
+  if (s.includes('cerrad')) return 'Cerrada';
+  return 'Pendiente';
+}
+
 function toTicketDocPayload(ticket: AuditTicket, uid: string) {
   const fecha = ensureDateStr(ticket.Fecha_Auditoria);
   const ticketIdClean = (ticket.Ticket_ID || '').trim().slice(0, 40);
   const sitioClean = (ticket.Sitio_Regional || '').trim().slice(0, 100);
+  const frente = ticket.Frente === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda';
+  const analistaClean =
+    frente === 'Mesa de Ayuda' ? canonicalizePersonName(ticket.Analista_MDA || '') : 'N/A';
+  const tecnicoClean =
+    frente === 'Soporte en Sitio' ? canonicalizePersonName(ticket.Tecnico_Sitio || '') : 'N/A';
+
   return {
     ID_Registro: sanitizeDocId(ticket.ID_Registro),
     Fecha_Auditoria: fecha,
     Semana_Periodo: ensureWeekStr(ticket.Semana_Periodo, fecha),
     Ticket_ID: ticketIdClean.length >= 2 ? ticketIdClean : 'INC-000',
     Sitio_Regional: sitioClean.length >= 2 ? sitioClean : 'Sede Central',
-    Frente: ticket.Frente === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda',
-    Analista_MDA: (ticket.Analista_MDA || '').slice(0, 100),
+    Frente: frente,
+    Analista_MDA: analistaClean.slice(0, 100),
     Hora_Recepcion: (ticket.Hora_Recepcion || '').slice(0, 8),
     Hora_Escalamiento_MDA: (ticket.Hora_Escalamiento_MDA || '').slice(0, 8),
     Minutos_Escalamiento:
-      typeof ticket.Minutos_Escalamiento === 'number'
+      typeof ticket.Minutos_Escalamiento === 'number' && !Number.isNaN(ticket.Minutos_Escalamiento)
         ? Math.max(0, Math.min(1440, ticket.Minutos_Escalamiento))
         : null,
     Cumple_MDA_15m:
       typeof ticket.Cumple_MDA_15m === 'boolean' ? ticket.Cumple_MDA_15m : null,
-    Tecnico_Sitio: (ticket.Tecnico_Sitio || '').slice(0, 100),
+    Tecnico_Sitio: tecnicoClean.slice(0, 100),
     Hora_Primera_Nota_Sitio: (ticket.Hora_Primera_Nota_Sitio || '').slice(0, 8),
     Minutos_Respuesta_Sitio:
-      typeof ticket.Minutos_Respuesta_Sitio === 'number'
+      typeof ticket.Minutos_Respuesta_Sitio === 'number' && !Number.isNaN(ticket.Minutos_Respuesta_Sitio)
         ? Math.max(0, Math.min(1440, ticket.Minutos_Respuesta_Sitio))
         : null,
     Cumple_Sitio_1h:
       typeof ticket.Cumple_Sitio_1h === 'boolean' ? ticket.Cumple_Sitio_1h : null,
-    Uso_Plantilla: ticket.Uso_Plantilla,
-    Ortografia_Coherencia: ticket.Ortografia_Coherencia,
-    Evidencia_Adjunta: ticket.Evidencia_Adjunta,
-    Estado_Ticket: ticket.Estado_Ticket,
+    Uso_Plantilla: coerceTemplateCompliance(ticket.Uso_Plantilla),
+    Ortografia_Coherencia: coerceSpellingQuality(ticket.Ortografia_Coherencia),
+    Evidencia_Adjunta: coerceEvidenceStatus(ticket.Evidencia_Adjunta),
+    Estado_Ticket: coerceTicketStatus(ticket.Estado_Ticket),
     Puntaje_Calidad: Math.max(0, Math.min(100, Number(ticket.Puntaje_Calidad) || 0)),
     Hallazgo_Detalle: (ticket.Hallazgo_Detalle || '').slice(0, 1500),
     Accion_Recomendada: (ticket.Accion_Recomendada || '').slice(0, 1500),
-    sourceType: ticket.sourceType || 'manual',
+    sourceType: coerceSourceType(ticket.sourceType),
     generatedTemplate: (ticket.generatedTemplate || '').slice(0, 4000),
     ownerId: uid,
     createdAt: serverTimestamp(),
@@ -217,9 +331,9 @@ function toActionPlanPayload(plan: ActionPlan, uid: string) {
     Frente: plan.Frente === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda',
     Hallazgo_Asociado: (plan.Hallazgo_Asociado || 'Hallazgo operativo').slice(0, 1000),
     Accion_Correctiva: (plan.Accion_Correctiva || 'Acción correctiva').slice(0, 1000),
-    Responsable: (plan.Responsable || 'Coordinador TI').slice(0, 120),
+    Responsable: (canonicalizePersonName(plan.Responsable || 'Coordinador TI') || 'Coordinador TI').slice(0, 120),
     Fecha_Compromiso: ensureDateStr(plan.Fecha_Compromiso),
-    Estado_Accion: plan.Estado_Accion,
+    Estado_Accion: coerceActionStatus(plan.Estado_Accion),
     ownerId: uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -242,21 +356,28 @@ export function subscribeUserTickets(
     (snap) => {
       const items: AuditTicket[] = snap.docs.map((d) => {
         const data = d.data();
+        const frente = data.Frente === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda';
         return {
           ID_Registro: String(data.ID_Registro || d.id),
           Fecha_Auditoria: String(data.Fecha_Auditoria || ''),
           Semana_Periodo: String(data.Semana_Periodo || ''),
           Ticket_ID: String(data.Ticket_ID || ''),
           Sitio_Regional: String(data.Sitio_Regional || ''),
-          Frente: data.Frente === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda',
-          Analista_MDA: String(data.Analista_MDA || ''),
+          Frente: frente,
+          Analista_MDA:
+            frente === 'Mesa de Ayuda'
+              ? canonicalizePersonName(String(data.Analista_MDA || ''))
+              : 'N/A',
           Hora_Recepcion: String(data.Hora_Recepcion || ''),
           Hora_Escalamiento_MDA: String(data.Hora_Escalamiento_MDA || ''),
           Minutos_Escalamiento:
             typeof data.Minutos_Escalamiento === 'number' ? data.Minutos_Escalamiento : null,
           Cumple_MDA_15m:
             typeof data.Cumple_MDA_15m === 'boolean' ? data.Cumple_MDA_15m : null,
-          Tecnico_Sitio: String(data.Tecnico_Sitio || ''),
+          Tecnico_Sitio:
+            frente === 'Soporte en Sitio'
+              ? canonicalizePersonName(String(data.Tecnico_Sitio || ''))
+              : 'N/A',
           Hora_Primera_Nota_Sitio: String(data.Hora_Primera_Nota_Sitio || ''),
           Minutos_Respuesta_Sitio:
             typeof data.Minutos_Respuesta_Sitio === 'number' ? data.Minutos_Respuesta_Sitio : null,
@@ -372,13 +493,16 @@ export async function saveTicketsToFirestore(
 ): Promise<void> {
   const path = 'audit_tickets';
   try {
-    const batch = writeBatch(db);
-    for (const t of tickets) {
-      const docId = sanitizeDocId(t.ID_Registro);
-      const ref = doc(db, path, docId);
-      batch.set(ref, toTicketDocPayload({ ...t, ID_Registro: docId }, uid));
+    for (let i = 0; i < tickets.length; i += 400) {
+      const slice = tickets.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const t of slice) {
+        const docId = sanitizeDocId(t.ID_Registro);
+        const ref = doc(db, path, docId);
+        batch.set(ref, toTicketDocPayload({ ...t, ID_Registro: docId }, uid));
+      }
+      await batch.commit();
     }
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -390,13 +514,16 @@ export async function saveActionPlansToFirestore(
 ): Promise<void> {
   const path = 'action_plans';
   try {
-    const batch = writeBatch(db);
-    for (const p of plans) {
-      const docId = sanitizeDocId(p.ID_Accion);
-      const ref = doc(db, path, docId);
-      batch.set(ref, toActionPlanPayload({ ...p, ID_Accion: docId }, uid));
+    for (let i = 0; i < plans.length; i += 400) {
+      const slice = plans.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const p of slice) {
+        const docId = sanitizeDocId(p.ID_Accion);
+        const ref = doc(db, path, docId);
+        batch.set(ref, toActionPlanPayload({ ...p, ID_Accion: docId }, uid));
+      }
+      await batch.commit();
     }
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

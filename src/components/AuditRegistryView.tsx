@@ -46,6 +46,7 @@ import {
   SITE_REGIONAL_OPTIONS,
   SOPORTE_EN_SITIO_STAFF,
   TEAM_DIRECTORY,
+  canonicalizePersonName,
   findTeamMemberByName,
 } from '../data/teamDirectory';
 import { ProfessionalReportTemplate } from './ProfessionalReportTemplate';
@@ -73,6 +74,7 @@ interface AuditRegistryViewProps {
   onAddIngestedReport: (report: IngestedReport) => Promise<void> | void;
   isCloudUser?: boolean;
   isAdminUser?: boolean;
+  linkedSheetTitle?: string | null;
 }
 
 type RegistrySubTab = 'screenshot' | 'report' | 'manual' | 'batch' | 'plans';
@@ -144,8 +146,17 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
   onAddIngestedReport,
   isCloudUser = false,
   isAdminUser = false,
+  linkedSheetTitle = null,
 }) => {
   const [subTab, setSubTab] = useState<RegistrySubTab>('screenshot');
+
+  const persistenceDestinationNote = isCloudUser
+    ? linkedSheetTitle
+      ? `en Firestore (nube) y enviado a Google Sheets '${linkedSheetTitle}'`
+      : 'en Firestore (nube). Para respaldar también en Google Sheets, vincula tu hoja en el menú lateral'
+    : linkedSheetTitle
+      ? `en este navegador (local) y enviado a Google Sheets '${linkedSheetTitle}'`
+      : 'solo en este navegador (local). Inicia sesión con Google para guardar en Firestore y Google Sheets';
 
   // --- Screenshot batch (unlimited) / Word (.docx/.doc) / PDF multi-case AI evaluation & review queue state ---
   const [uploadKind, setUploadKind] = useState<'images' | 'pdf' | 'word' | null>(null);
@@ -1018,7 +1029,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       setShotSuccess(
         `${ticketsToSave.length} ${
           ticketsToSave.length === 1 ? 'caso guardado' : 'casos guardados'
-        } en el tablero${
+        }${
           plansCreated > 0
             ? ` y ${plansCreated} ${
                 plansCreated === 1
@@ -1026,7 +1037,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
                   : 'planes de acción generados'
               }`
             : ''
-        } tras tu revisión.`
+        } ${persistenceDestinationNote}.`
       );
       setReviewDrafts([]);
       setActiveDraftIdx(0);
@@ -1146,27 +1157,34 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
 
   const handleCommitReportPreview = async () => {
     if (!reportPreview) return;
-    if (reportPreview.tickets.length > 0) {
-      await onAddTickets(reportPreview.tickets);
-    }
-    if (reportPreview.actionPlans.length > 0) {
-      await onAddActionPlans(reportPreview.actionPlans);
-    }
-    await onAddIngestedReport({
-      ID_Informe: `INF-${Date.now().toString(36).toUpperCase()}`,
-      fileName: reportPreview.fileName,
-      sourceFormat: reportPreview.sourceFormat,
-      executiveSummary: reportPreview.executiveSummary,
-      ticketsCount: reportPreview.tickets.length,
-      plansCount: reportPreview.actionPlans.length,
-      createdAt: todayStr,
-    });
+    setReportError(null);
+    try {
+      if (reportPreview.tickets.length > 0) {
+        await onAddTickets(reportPreview.tickets);
+      }
+      if (reportPreview.actionPlans.length > 0) {
+        await onAddActionPlans(reportPreview.actionPlans);
+      }
+      await onAddIngestedReport({
+        ID_Informe: `INF-${Date.now().toString(36).toUpperCase()}`,
+        fileName: reportPreview.fileName,
+        sourceFormat: reportPreview.sourceFormat,
+        executiveSummary: reportPreview.executiveSummary,
+        ticketsCount: reportPreview.tickets.length,
+        plansCount: reportPreview.actionPlans.length,
+        createdAt: todayStr,
+      });
 
-    setReportSuccess(
-      `Informe incorporado: ${reportPreview.tickets.length} tickets y ${reportPreview.actionPlans.length} planes de acción alimentaron el tablero.`
-    );
-    setReportPreview(null);
-    setReportText('');
+      setReportSuccess(
+        `Informe incorporado (${reportPreview.tickets.length} tickets y ${reportPreview.actionPlans.length} planes) ${persistenceDestinationNote}.`
+      );
+      setReportPreview(null);
+      setReportText('');
+    } catch (err) {
+      setReportError(
+        err instanceof Error ? err.message : 'No se pudo guardar el informe en la base de datos.'
+      );
+    }
   };
 
   // --- Manual form handlers ---
@@ -1205,6 +1223,9 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
     }
 
     const isMda = frente === 'Mesa de Ayuda';
+    const canonicalAnalista = isMda ? canonicalizePersonName(analista.trim()) : 'N/A';
+    const canonicalTecnico = !isMda ? canonicalizePersonName(tecnico.trim()) : 'N/A';
+
     const newRecord: AuditTicket = {
       ID_Registro: `AUD-${Date.now().toString(36).toUpperCase()}`,
       Fecha_Auditoria: fecha,
@@ -1212,12 +1233,12 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       Ticket_ID: ticketId.trim().toUpperCase(),
       Sitio_Regional: regional.trim(),
       Frente: frente,
-      Analista_MDA: isMda ? analista.trim() : 'N/A',
+      Analista_MDA: canonicalAnalista,
       Hora_Recepcion: horaRecepcion,
       Hora_Escalamiento_MDA: isMda ? horaFin : '',
       Minutos_Escalamiento: isMda ? liveCalc.minutes : null,
       Cumple_MDA_15m: isMda ? liveCalc.cumpleMda : null,
-      Tecnico_Sitio: !isMda ? tecnico.trim() : 'N/A',
+      Tecnico_Sitio: canonicalTecnico,
       Hora_Primera_Nota_Sitio: !isMda ? horaFin : '',
       Minutos_Respuesta_Sitio: !isMda ? liveCalc.minutes : null,
       Cumple_Sitio_1h: !isMda ? liveCalc.cumpleSitio : null,
@@ -1231,13 +1252,19 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       sourceType: 'manual',
     };
 
-    await onAddTickets([newRecord]);
-    setFormSuccess(
-      `Auditoría ${newRecord.Ticket_ID} registrada (${liveCalc.minutes} min · Score ${newRecord.Puntaje_Calidad}/100).`
-    );
-    setTicketId('');
-    setHallazgo('');
-    setAccionRec('');
+    try {
+      await onAddTickets([newRecord]);
+      setFormSuccess(
+        `Auditoría ${newRecord.Ticket_ID} guardada (${liveCalc.minutes} min · Score ${newRecord.Puntaje_Calidad}/100) ${persistenceDestinationNote}.`
+      );
+      setTicketId('');
+      setHallazgo('');
+      setAccionRec('');
+    } catch (err) {
+      setFormError(
+        err instanceof Error ? err.message : 'No se pudo guardar la auditoría.'
+      );
+    }
   };
 
   // --- Batch handlers ---
@@ -1270,9 +1297,15 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
 
   const handleConfirmBatch = async () => {
     if (batchPreview.length === 0) return;
-    await onAddTickets(batchPreview);
-    setBatchMessage(`${batchPreview.length} tickets importados al registro operativo.`);
-    setBatchPreview([]);
+    try {
+      await onAddTickets(batchPreview);
+      setBatchMessage(`${batchPreview.length} tickets guardados ${persistenceDestinationNote}.`);
+      setBatchPreview([]);
+    } catch (err) {
+      setBatchMessage(
+        err instanceof Error ? `Error al guardar lote: ${err.message}` : 'Error al guardar el lote.'
+      );
+    }
   };
 
   // --- Action plan handlers ---
@@ -1283,20 +1316,26 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       setPlanError('Completa hallazgo, acción correctiva y responsable.');
       return;
     }
-    await onAddActionPlan({
-      ID_Accion: `PA-${Date.now().toString(36).toUpperCase().slice(-5)}`,
-      Fecha_Creacion: todayStr,
-      Semana_Periodo: getIsoWeekPeriod(todayStr),
-      Frente: planFrente,
-      Hallazgo_Asociado: planHallazgo.trim(),
-      Accion_Correctiva: planAccion.trim(),
-      Responsable: planResp.trim(),
-      Fecha_Compromiso: planFecha,
-      Estado_Accion: 'Pendiente',
-    });
-    setPlanHallazgo('');
-    setPlanAccion('');
-    setPlanResp('');
+    try {
+      await onAddActionPlan({
+        ID_Accion: `PA-${Date.now().toString(36).toUpperCase().slice(-5)}`,
+        Fecha_Creacion: todayStr,
+        Semana_Periodo: getIsoWeekPeriod(todayStr),
+        Frente: planFrente,
+        Hallazgo_Asociado: planHallazgo.trim(),
+        Accion_Correctiva: planAccion.trim(),
+        Responsable: canonicalizePersonName(planResp.trim()),
+        Fecha_Compromiso: planFecha,
+        Estado_Accion: 'Pendiente',
+      });
+      setPlanHallazgo('');
+      setPlanAccion('');
+      setPlanResp('');
+    } catch (err) {
+      setPlanError(
+        err instanceof Error ? err.message : 'No se pudo guardar el plan de acción.'
+      );
+    }
   };
 
   return (
@@ -1309,6 +1348,12 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           </h2>
           <p className="text-xs text-slate-500">
             Sube documentos Word (.docx / .doc) sin distorsión de PDF, PDFs consolidados o lotes ilimitados de fotos (15, 20+ pantallazos semanales)
+          </p>
+          <p className="text-[11px] font-medium text-[#1e3a8a] mt-1">
+            Destino de guardado actual: {isCloudUser ? 'Firestore en la nube' : 'Navegador local (inicia sesión con Google para nube)'} ·{' '}
+            {linkedSheetTitle
+              ? `Google Sheets '${linkedSheetTitle}' (sincronización automática)`
+              : 'Google Sheets sin vincular (opcional en menú lateral)'}
           </p>
         </div>
 

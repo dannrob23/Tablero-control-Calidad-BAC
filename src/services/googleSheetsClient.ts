@@ -1,4 +1,12 @@
 import type { ActionPlan, AuditTicket } from '../utils/itsmAnalytics';
+import { canonicalizePersonName } from '../data/teamDirectory';
+
+export class SheetsAuthError extends Error {
+  constructor(message = 'La autorización de Google Sheets expiró. Vuelve a conectar para sincronizar.') {
+    super(message);
+    this.name = 'SheetsAuthError';
+  }
+}
 
 export const SPREADSHEET_TITLE = 'BD_Monitoreo_Calidad';
 export const WS_AUDITORIA = 'Auditoria_Tickets';
@@ -75,6 +83,9 @@ async function ensureRequiredTabs(token: string, spreadsheetId: string): Promise
     )}?fields=spreadsheetId,properties.title,sheets.properties(sheetId,title)`,
     { headers: buildAuthHeaders(token) }
   );
+  if (metaResp.status === 401) {
+    throw new SheetsAuthError();
+  }
   if (!metaResp.ok) {
     const errBody = await metaResp.json().catch(() => ({}));
     throw new Error(
@@ -322,6 +333,9 @@ export async function syncDataToGoogleSheet(
     ),
   ]);
 
+  if (audPut.status === 401 || planPut.status === 401) {
+    throw new SheetsAuthError();
+  }
   if (!audPut.ok || !planPut.ok) {
     throw new Error('No se pudieron escribir todos los registros en Google Sheets.');
   }
@@ -362,6 +376,9 @@ export async function readDataFromGoogleSheet(
     ),
   ]);
 
+  if (audResp.status === 401 || planResp.status === 401) {
+    throw new SheetsAuthError();
+  }
   if (!audResp.ok || !planResp.ok) {
     throw new Error('No se pudieron leer los datos desde Google Sheets.');
   }
@@ -372,31 +389,36 @@ export async function readDataFromGoogleSheet(
   const audRows: string[][] = Array.isArray(audJson?.values) ? audJson.values : [];
   const planRows: string[][] = Array.isArray(planJson?.values) ? planJson.values : [];
 
-  const tickets: AuditTicket[] = audRows.slice(1).filter((r) => r.length >= 4 && r[0]).map((r) => ({
-    ID_Registro: String(r[0] || ''),
-    Fecha_Auditoria: String(r[1] || ''),
-    Semana_Periodo: String(r[2] || ''),
-    Ticket_ID: String(r[3] || ''),
-    Sitio_Regional: String(r[4] || ''),
-    Frente: String(r[5]) === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda',
-    Analista_MDA: String(r[6] || 'N/A'),
-    Hora_Recepcion: String(r[7] || ''),
-    Hora_Escalamiento_MDA: String(r[8] || ''),
-    Minutos_Escalamiento: r[9] !== undefined && r[9] !== '' ? Number(r[9]) : null,
-    Cumple_MDA_15m: parseBoolCell(r[10]),
-    Tecnico_Sitio: String(r[11] || 'N/A'),
-    Hora_Primera_Nota_Sitio: String(r[12] || ''),
-    Minutos_Respuesta_Sitio: r[13] !== undefined && r[13] !== '' ? Number(r[13]) : null,
-    Cumple_Sitio_1h: parseBoolCell(r[14]),
-    Uso_Plantilla: (r[15] as AuditTicket['Uso_Plantilla']) || 'Cumple',
-    Ortografia_Coherencia: (r[16] as AuditTicket['Ortografia_Coherencia']) || 'Cumple',
-    Evidencia_Adjunta: (r[17] as AuditTicket['Evidencia_Adjunta']) || 'Sí',
-    Estado_Ticket: (r[18] as AuditTicket['Estado_Ticket']) || 'Cerrado',
-    Puntaje_Calidad: Number(r[19] || 0),
-    Hallazgo_Detalle: String(r[20] || ''),
-    Accion_Recomendada: String(r[21] || ''),
-    generatedTemplate: String(r[22] || ''),
-  }));
+  const tickets: AuditTicket[] = audRows.slice(1).filter((r) => r.length >= 4 && r[0]).map((r) => {
+    const frente = String(r[5]) === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda';
+    const rawMda = String(r[6] || 'N/A');
+    const rawSitio = String(r[11] || 'N/A');
+    return {
+      ID_Registro: String(r[0] || ''),
+      Fecha_Auditoria: String(r[1] || ''),
+      Semana_Periodo: String(r[2] || ''),
+      Ticket_ID: String(r[3] || ''),
+      Sitio_Regional: String(r[4] || ''),
+      Frente: frente,
+      Analista_MDA: frente === 'Mesa de Ayuda' ? canonicalizePersonName(rawMda) : 'N/A',
+      Hora_Recepcion: String(r[7] || ''),
+      Hora_Escalamiento_MDA: String(r[8] || ''),
+      Minutos_Escalamiento: r[9] !== undefined && r[9] !== '' ? Number(r[9]) : null,
+      Cumple_MDA_15m: parseBoolCell(r[10]),
+      Tecnico_Sitio: frente === 'Soporte en Sitio' ? canonicalizePersonName(rawSitio) : 'N/A',
+      Hora_Primera_Nota_Sitio: String(r[12] || ''),
+      Minutos_Respuesta_Sitio: r[13] !== undefined && r[13] !== '' ? Number(r[13]) : null,
+      Cumple_Sitio_1h: parseBoolCell(r[14]),
+      Uso_Plantilla: (r[15] as AuditTicket['Uso_Plantilla']) || 'Cumple',
+      Ortografia_Coherencia: (r[16] as AuditTicket['Ortografia_Coherencia']) || 'Cumple',
+      Evidencia_Adjunta: (r[17] as AuditTicket['Evidencia_Adjunta']) || 'Sí',
+      Estado_Ticket: (r[18] as AuditTicket['Estado_Ticket']) || 'Cerrado',
+      Puntaje_Calidad: Number(r[19] || 0),
+      Hallazgo_Detalle: String(r[20] || ''),
+      Accion_Recomendada: String(r[21] || ''),
+      generatedTemplate: String(r[22] || ''),
+    };
+  });
 
   const actionPlans: ActionPlan[] = planRows.slice(1).filter((r) => r.length >= 4 && r[0]).map((r) => ({
     ID_Accion: String(r[0] || ''),

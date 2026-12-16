@@ -1,4 +1,8 @@
-import { findTeamMemberByName } from '../data/teamDirectory';
+import {
+  canonicalizePersonName,
+  findTeamMemberByName,
+  getPersonGroupingKey,
+} from '../data/teamDirectory';
 
 export type FrontType = 'Mesa de Ayuda' | 'Soporte en Sitio';
 export type TemplateCompliance = 'Cumple' | 'Parcial' | 'No Cumple';
@@ -143,9 +147,9 @@ export function buildAuditTicketFromDraft(
   const front: FrontType = draft.frente;
   const isMda = front === 'Mesa de Ayuda';
   const metrics = recalculateDraftMetrics(draft);
-  const owner =
-    matchedMember?.name || (draft.responsable || '').trim() || 'Sin Asignar';
-  const uniqueSuffix = suffix ? `-${suffix}` : '';
+  const ownerRaw = (draft.responsable || '').trim();
+  const owner = matchedMember?.name || (ownerRaw ? canonicalizePersonName(ownerRaw) : 'Sin Asignar');
+  const uniqueSuffix = suffix ? `-${suffix}` : `-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
 
   return {
     ID_Registro: `AUD-SCR-${Date.now().toString(36).toUpperCase()}${uniqueSuffix}`,
@@ -457,7 +461,8 @@ export function normalizeEvaluatedTicket(
       ? 'En espera'
       : 'Cerrado';
 
-  const owner = matchedMember?.name || (raw.responsable || '').trim() || 'Sin Asignar';
+  const rawOwner = (raw.responsable || '').trim();
+  const owner = matchedMember?.name || (rawOwner ? canonicalizePersonName(rawOwner) : 'Sin Asignar');
   const score = calculateQualityScore({
     front,
     cumpleMda,
@@ -633,7 +638,11 @@ export function filterTickets(tickets: AuditTicket[], filters: GlobalFilters): A
     if (filters.regional !== 'Todos' && t.Sitio_Regional !== filters.regional) return false;
     if (filters.front !== 'Todos' && t.Frente !== filters.front) return false;
     if (filters.person !== 'Todos') {
-      if (t.Analista_MDA !== filters.person && t.Tecnico_Sitio !== filters.person) {
+      const targetPersonKey = getPersonGroupingKey(filters.person);
+      if (
+        getPersonGroupingKey(t.Analista_MDA) !== targetPersonKey &&
+        getPersonGroupingKey(t.Tecnico_Sitio) !== targetPersonKey
+      ) {
         return false;
       }
     }
@@ -789,18 +798,23 @@ export function buildLeaderboard(
   front: FrontType
 ): LeaderboardEntry[] {
   const filtered = tickets.filter((t) => t.Frente === front);
-  const grouped = new Map<string, AuditTicket[]>();
+  const grouped = new Map<string, { displayName: string; items: AuditTicket[] }>();
 
   for (const t of filtered) {
-    const name = front === 'Mesa de Ayuda' ? t.Analista_MDA : t.Tecnico_Sitio;
-    if (!name || name === 'N/A' || name === '-') continue;
-    const list = grouped.get(name) || [];
-    list.push(t);
-    grouped.set(name, list);
+    const rawName = front === 'Mesa de Ayuda' ? t.Analista_MDA : t.Tecnico_Sitio;
+    const cleanName = canonicalizePersonName(rawName);
+    if (!cleanName || cleanName === 'N/A' || cleanName === '-') continue;
+    const key = getPersonGroupingKey(cleanName) || cleanName.toLowerCase();
+    const bucket = grouped.get(key) || { displayName: cleanName, items: [] };
+    if (findTeamMemberByName(cleanName)) {
+      bucket.displayName = cleanName;
+    }
+    bucket.items.push(t);
+    grouped.set(key, bucket);
   }
 
-  return Array.from(grouped.entries())
-    .map(([person, items]) => {
+  return Array.from(grouped.values())
+    .map(({ displayName: person, items }) => {
       const minutesList = items
         .map((t) =>
           front === 'Mesa de Ayuda' ? t.Minutos_Escalamiento : t.Minutos_Respuesta_Sitio
@@ -960,13 +974,21 @@ export function parseCsvBatch(csvText: string): AuditTicket[] {
       Sitio_Regional: record['Sitio_Regional'] || 'Bogotá - Sede Central',
       Frente: frente,
       Analista_MDA:
-        frente === 'Mesa de Ayuda' ? record['Analista_MDA'] || 'Sin Asignar' : 'N/A',
+        frente === 'Mesa de Ayuda'
+          ? record['Analista_MDA']
+            ? canonicalizePersonName(record['Analista_MDA'])
+            : 'Sin Asignar'
+          : 'N/A',
       Hora_Recepcion: hRec,
       Hora_Escalamiento_MDA: frente === 'Mesa de Ayuda' ? hEsc : '',
       Minutos_Escalamiento: minEsc,
       Cumple_MDA_15m: cumpleMda,
       Tecnico_Sitio:
-        frente === 'Soporte en Sitio' ? record['Tecnico_Sitio'] || 'Sin Asignar' : 'N/A',
+        frente === 'Soporte en Sitio'
+          ? record['Tecnico_Sitio']
+            ? canonicalizePersonName(record['Tecnico_Sitio'])
+            : 'Sin Asignar'
+          : 'N/A',
       Hora_Primera_Nota_Sitio: frente === 'Soporte en Sitio' ? hSit : '',
       Minutos_Respuesta_Sitio: minSit,
       Cumple_Sitio_1h: cumpleSit,
@@ -981,4 +1003,100 @@ export function parseCsvBatch(csvText: string): AuditTicket[] {
   }
 
   return rows;
+}
+
+function escapeCsvCell(val: unknown): string {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function buildAuditoriaCsv(tickets: AuditTicket[]): string {
+  const cols = [
+    'ID_Registro',
+    'Fecha_Auditoria',
+    'Semana_Periodo',
+    'Ticket_ID',
+    'Sitio_Regional',
+    'Frente',
+    'Analista_MDA',
+    'Hora_Recepcion',
+    'Hora_Escalamiento_MDA',
+    'Minutos_Escalamiento',
+    'Cumple_MDA_15m',
+    'Tecnico_Sitio',
+    'Hora_Primera_Nota_Sitio',
+    'Minutos_Respuesta_Sitio',
+    'Cumple_Sitio_1h',
+    'Uso_Plantilla',
+    'Ortografia_Coherencia',
+    'Evidencia_Adjunta',
+    'Estado_Ticket',
+    'Puntaje_Calidad',
+    'Hallazgo_Detalle',
+    'Accion_Recomendada',
+    'Plantilla_Generada',
+  ];
+  const rows = tickets.map((t) =>
+    [
+      t.ID_Registro,
+      t.Fecha_Auditoria,
+      t.Semana_Periodo,
+      t.Ticket_ID,
+      t.Sitio_Regional,
+      t.Frente,
+      t.Analista_MDA,
+      t.Hora_Recepcion,
+      t.Hora_Escalamiento_MDA,
+      t.Minutos_Escalamiento ?? '',
+      t.Cumple_MDA_15m === null ? '' : t.Cumple_MDA_15m ? 'True' : 'False',
+      t.Tecnico_Sitio,
+      t.Hora_Primera_Nota_Sitio,
+      t.Minutos_Respuesta_Sitio ?? '',
+      t.Cumple_Sitio_1h === null ? '' : t.Cumple_Sitio_1h ? 'True' : 'False',
+      t.Uso_Plantilla,
+      t.Ortografia_Coherencia,
+      t.Evidencia_Adjunta,
+      t.Estado_Ticket,
+      t.Puntaje_Calidad,
+      t.Hallazgo_Detalle,
+      t.Accion_Recomendada,
+      t.generatedTemplate || '',
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  return [cols.join(','), ...rows].join('\n');
+}
+
+export function buildPlanAccionCsv(plans: ActionPlan[]): string {
+  const cols = [
+    'ID_Accion',
+    'Fecha_Creacion',
+    'Semana_Periodo',
+    'Frente',
+    'Hallazgo_Asociado',
+    'Accion_Correctiva',
+    'Responsable',
+    'Fecha_Compromiso',
+    'Estado_Accion',
+  ];
+  const rows = plans.map((p) =>
+    [
+      p.ID_Accion,
+      p.Fecha_Creacion,
+      p.Semana_Periodo,
+      p.Frente,
+      p.Hallazgo_Asociado,
+      p.Accion_Correctiva,
+      p.Responsable,
+      p.Fecha_Compromiso,
+      p.Estado_Accion,
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  return [cols.join(','), ...rows].join('\n');
 }

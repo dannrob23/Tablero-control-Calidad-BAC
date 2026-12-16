@@ -15,7 +15,12 @@ import requirementsRaw from '../../requirements.txt?raw';
 import secretsTomlRaw from '../../.streamlit/secrets.toml.example?raw';
 import deployGuideRaw from '../../STREAMLIT_DEPLOY.md?raw';
 import type { LinkedGoogleSheet } from '../services/googleSheetsClient';
-import type { ActionPlan, AuditTicket } from '../utils/itsmAnalytics';
+import {
+  buildAuditoriaCsv,
+  buildPlanAccionCsv,
+  type ActionPlan,
+  type AuditTicket,
+} from '../utils/itsmAnalytics';
 
 type KitFileKey = 'app.py' | 'requirements.txt' | 'secrets.toml' | 'deploy.md';
 
@@ -63,102 +68,6 @@ const GITHUB_SECRETS_TEMPLATE = `DEEPSEEK_API_KEY = "PEGA_AQUI_TU_DEEPSEEK_API_K
 GITHUB_TOKEN = "TU_TOKEN_CLASSIC_DE_GITHUB"
 GITHUB_REPO = "dannrob23/Tablero-control-Calidad-BAC"
 GITHUB_BRANCH = "main"`;
-
-function escapeCsvCell(val: unknown): string {
-  const s = val === null || val === undefined ? '' : String(val);
-  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
-function buildAuditoriaCsv(tickets: AuditTicket[]): string {
-  const cols = [
-    'ID_Registro',
-    'Fecha_Auditoria',
-    'Semana_Periodo',
-    'Ticket_ID',
-    'Sitio_Regional',
-    'Frente',
-    'Analista_MDA',
-    'Hora_Recepcion',
-    'Hora_Escalamiento_MDA',
-    'Minutos_Escalamiento',
-    'Cumple_MDA_15m',
-    'Tecnico_Sitio',
-    'Hora_Primera_Nota_Sitio',
-    'Minutos_Respuesta_Sitio',
-    'Cumple_Sitio_1h',
-    'Uso_Plantilla',
-    'Ortografia_Coherencia',
-    'Evidencia_Adjunta',
-    'Estado_Ticket',
-    'Puntaje_Calidad',
-    'Hallazgo_Detalle',
-    'Accion_Recomendada',
-    'Plantilla_Generada',
-  ];
-  const rows = tickets.map((t) =>
-    [
-      t.ID_Registro,
-      t.Fecha_Auditoria,
-      t.Semana_Periodo,
-      t.Ticket_ID,
-      t.Sitio_Regional,
-      t.Frente,
-      t.Analista_MDA,
-      t.Hora_Recepcion,
-      t.Hora_Escalamiento_MDA,
-      t.Minutos_Escalamiento ?? '',
-      t.Cumple_MDA_15m === null ? '' : t.Cumple_MDA_15m ? 'True' : 'False',
-      t.Tecnico_Sitio,
-      t.Hora_Primera_Nota_Sitio,
-      t.Minutos_Respuesta_Sitio ?? '',
-      t.Cumple_Sitio_1h === null ? '' : t.Cumple_Sitio_1h ? 'True' : 'False',
-      t.Uso_Plantilla,
-      t.Ortografia_Coherencia,
-      t.Evidencia_Adjunta,
-      t.Estado_Ticket,
-      t.Puntaje_Calidad,
-      t.Hallazgo_Detalle,
-      t.Accion_Recomendada,
-      t.generatedTemplate || '',
-    ]
-      .map(escapeCsvCell)
-      .join(',')
-  );
-  return [cols.join(','), ...rows].join('\n');
-}
-
-function buildPlanAccionCsv(plans: ActionPlan[]): string {
-  const cols = [
-    'ID_Accion',
-    'Fecha_Creacion',
-    'Semana_Periodo',
-    'Frente',
-    'Hallazgo_Asociado',
-    'Accion_Correctiva',
-    'Responsable',
-    'Fecha_Compromiso',
-    'Estado_Accion',
-  ];
-  const rows = plans.map((p) =>
-    [
-      p.ID_Accion,
-      p.Fecha_Creacion,
-      p.Semana_Periodo,
-      p.Frente,
-      p.Hallazgo_Asociado,
-      p.Accion_Correctiva,
-      p.Responsable,
-      p.Fecha_Compromiso,
-      p.Estado_Accion,
-    ]
-      .map(escapeCsvCell)
-      .join(',')
-  );
-  return [cols.join(','), ...rows].join('\n');
-}
 
 interface StreamlitKitViewProps {
   linkedSheet: LinkedGoogleSheet | null;
