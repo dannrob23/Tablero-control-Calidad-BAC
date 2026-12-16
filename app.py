@@ -17,6 +17,7 @@ import re
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -827,6 +828,32 @@ def _extraer_texto_pdf(pdf_bytes: bytes) -> str:
     return "\n\n".join(paginas)
 
 
+def _optimizar_pil_a_jpeg_bytes(pil_img: Image.Image, max_dim: int = 1450, quality: int = 85) -> bytes:
+    """Convierte y redimensiona capturas a JPEG nítido y ligero (max 1450px) para acelerar IA multimodal."""
+    img = pil_img
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        fondo = Image.new("RGB", img.size, (255, 255, 255))
+        rgba = img.convert("RGBA")
+        fondo.paste(rgba, mask=rgba.split()[-1])
+        img = fondo
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+    else:
+        img = img.copy()
+
+    if max(img.size) > max_dim:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def _error_reintentable_gemini(exc: Exception) -> bool:
+    msg = str(exc)
+    return any(tok in msg for tok in ("503", "UNAVAILABLE", "429", "404", "400"))
+
+
 def evaluar_pantallazo_gemini(
     imagen_bytes: bytes, frente_sugerido: str = "", notas_auditor: str = ""
 ) -> Dict[str, Any]:
@@ -837,10 +864,14 @@ def evaluar_pantallazo_gemini(
         )
     client = obtener_cliente_gemini()
     img = Image.open(io.BytesIO(imagen_bytes))
+    img_part = types.Part.from_bytes(
+        data=_optimizar_pil_a_jpeg_bytes(img),
+        mime_type="image/jpeg",
+    )
     prompt = f"""Analiza este pantallazo de un caso de soporte técnico TI (Mesa de Ayuda o Soporte en Sitio).
 Evalúa cumplimiento de ANS (Mesa de Ayuda <= 15 min, Soporte en Sitio < 60 min), adherencia a plantilla ('Cumple', 'Parcial', 'No Cumple'),
 ortografía/coherencia ('Cumple', 'Con Observaciones', 'No Cumple'), evidencia adjunta ('Sí', 'No', 'N/A') y estado.
-Genera en 'plantillaGenerada' la plantilla ITSM estandarizada completa en español lista para copiar.
+Sé concreto: 'hallazgoDetalle', 'accionRecomendada' y 'resumenEvaluacion' en 1-2 frases; 'plantillaGenerada' compacta (6-8 líneas ITSM estándar listas para copiar).
 Frente sugerido: {frente_sugerido or 'Detección automática'}.
 Notas auditor: {notas_auditor or 'Ninguna'}.
 Nómina oficial: {GUIA_NOMINA_IA}
@@ -849,17 +880,17 @@ horaRecepcion (HH:MM), horaAtencion (HH:MM), usoPlantilla, ortografiaCoherencia,
 hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada."""
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
         try:
             resp = client.models.generate_content(
                 model=modelo,
-                contents=[img, prompt],
+                contents=[img_part, prompt],
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
             break
         except Exception as exc:
             last_err = exc
-            if "503" not in str(exc) and "UNAVAILABLE" not in str(exc):
+            if not _error_reintentable_gemini(exc):
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
@@ -876,6 +907,7 @@ Analiza todas las páginas, separa cada caso/ticket y audita cada uno independie
 - Mesa de Ayuda: escalamiento <= 15 min. Soporte en Sitio: 1.ª nota < 60 min.
 - Evalúa uso de plantilla ('Cumple', 'Parcial', 'No Cumple'), ortografía ('Cumple', 'Con Observaciones', 'No Cumple'), evidencia ('Sí', 'No', 'N/A') y estado ('Abierto', 'En espera', 'Cerrado').
 - Fecha por defecto si falta: {date.today().isoformat()}.
+- Sé concreto: hallazgos/acciones en 1-2 frases y 'plantillaGenerada' compacta (6-8 líneas).
 - Frente sugerido: {frente_sugerido or 'Detección automática'}.
 - Notas auditor: {notas_auditor or 'Ninguna'}.
 - Nómina oficial: {GUIA_NOMINA_IA}
@@ -899,7 +931,7 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
     pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
         try:
             resp = client.models.generate_content(
                 model=modelo,
@@ -909,7 +941,7 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
             break
         except Exception as exc:
             last_err = exc
-            if "503" not in str(exc) and "UNAVAILABLE" not in str(exc):
+            if not _error_reintentable_gemini(exc):
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
@@ -984,11 +1016,8 @@ def extraer_contenido_docx(docx_bytes: bytes) -> Dict[str, Any]:
                 continue
             try:
                 pil_img = Image.open(io.BytesIO(raw_img))
-                if pil_img.mode not in ("RGB", "RGBA"):
-                    pil_img = pil_img.convert("RGB")
-                if max(pil_img.size) > 1900:
-                    pil_img.thumbnail((1900, 1900), Image.Resampling.LANCZOS)
-                imagenes.append({"name": nombre, "image": pil_img})
+                jpeg_bytes = _optimizar_pil_a_jpeg_bytes(pil_img)
+                imagenes.append({"name": nombre, "jpeg_bytes": jpeg_bytes})
             except Exception:
                 omitidas_vector.append(nombre)
 
@@ -1023,25 +1052,26 @@ def _llamar_gemini_lote_imagenes(
     frente_sugerido: str = "",
     notas_auditor: str = "",
     texto_complementario: str = "",
+    client: Optional[genai.Client] = None,
 ) -> Dict[str, Any]:
-    client = obtener_cliente_gemini()
+    cli = client or obtener_cliente_gemini()
     manifiesto = "\n".join(
         f"- Captura {start_idx + i + 1}: {item['name']}" for i, item in enumerate(lote_imgs)
     )
     extra_txt = (
-        f"\nTexto complementario extraído del Word:\n{texto_complementario[:8000]}"
+        f"\nTexto complementario del Word:\n{texto_complementario[:6000]}"
         if texto_complementario
         else ""
     )
     prompt = f"""Eres un Auditor Senior de Calidad ITSM/ANS.
 Analiza TODAS las capturas adjuntas correspondientes a {origen_label}.
-Puede haber 1 o más casos por imagen. Identifica cada ticket por separado en orden y audítalo:
-- Mesa de Ayuda: tiempo de escalamiento <= 15 min desde recepción.
+Identifica cada ticket por separado en orden de aparición y audítalo:
+- Mesa de Ayuda: escalamiento <= 15 min desde recepción.
 - Soporte en Sitio: primera nota/respuesta < 60 min desde recepción.
 - Evalúa uso de plantilla ('Cumple', 'Parcial', 'No Cumple'), ortografía ('Cumple', 'Con Observaciones', 'No Cumple'), evidencia ('Sí', 'No', 'N/A') y estado ('Abierto', 'En espera', 'Cerrado').
 - Fecha por defecto si falta: {date.today().isoformat()}.
 - En 'paginaReferencia' indica el nombre de la captura correspondiente.
-- Genera 'plantillaGenerada' completa y 'resumenMuestra' ejecutivo (2-4 líneas).
+- Sé concreto: 'hallazgoDetalle', 'accionRecomendada' y 'resumenEvaluacion' en 1-2 frases; 'plantillaGenerada' compacta (6-8 líneas estándar ITSM); 'resumenMuestra' en 2 líneas.
 Capturas en este bloque:
 {manifiesto}{extra_txt}
 Frente sugerido: {frente_sugerido or 'Detección automática'}.
@@ -1051,12 +1081,21 @@ Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con
 ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
 ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada)."""
 
-    contents: List[Any] = [item["image"] for item in lote_imgs] + [prompt]
+    partes_img = [
+        types.Part.from_bytes(
+            data=item["jpeg_bytes"]
+            if "jpeg_bytes" in item
+            else _optimizar_pil_a_jpeg_bytes(item["image"]),
+            mime_type="image/jpeg",
+        )
+        for item in lote_imgs
+    ]
+    contents: List[Any] = partes_img + [prompt]
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
         try:
-            resp = client.models.generate_content(
+            resp = cli.models.generate_content(
                 model=modelo,
                 contents=contents,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
@@ -1064,7 +1103,7 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
             break
         except Exception as exc:
             last_err = exc
-            if "503" not in str(exc) and "UNAVAILABLE" not in str(exc) and "429" not in str(exc):
+            if not _error_reintentable_gemini(exc):
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
@@ -1079,35 +1118,62 @@ def evaluar_imagenes_lote_gemini(
     texto_complementario: str = "",
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Evalúa un lote ilimitado de capturas (15, 20, 30+ fotos) en bloques de 3 imágenes."""
+    """Evalúa un lote ilimitado de capturas (15, 20, 30+ fotos) en bloques de 4 imágenes en paralelo."""
     if not _obtener_gemini_key():
         raise RuntimeError(
             "El análisis visual de pantallazos requiere GEMINI_API_KEY en Settings → Secrets (DeepSeek solo analiza texto)."
         )
-    chunk_size = 3
+    client = obtener_cliente_gemini()
+    chunk_size = 4
     total_imgs = len(imagenes_info)
     total_bloques = max(1, (total_imgs + chunk_size - 1) // chunk_size)
-    todos_casos: List[Dict[str, Any]] = []
-    resumenes: List[str] = []
 
+    bloques: List[Tuple[int, int, List[Dict[str, Any]]]] = []
     for b_idx in range(total_bloques):
         ini = b_idx * chunk_size
         fin = min(ini + chunk_size, total_imgs)
-        lote = imagenes_info[ini:fin]
-        if progress_cb:
-            progress_cb(
-                b_idx + 1,
-                total_bloques,
-                f"Analizando bloque {b_idx + 1} de {total_bloques} (capturas {ini + 1}–{fin} de {total_imgs})...",
-            )
-        res = _llamar_gemini_lote_imagenes(
-            lote,
-            origen_label=f"{origen_label} (bloque {b_idx + 1}/{total_bloques})",
-            start_idx=len(todos_casos),
-            frente_sugerido=frente_sugerido,
-            notas_auditor=notas_auditor,
-            texto_complementario=texto_complementario if b_idx == 0 else "",
+        bloques.append((b_idx, ini, imagenes_info[ini:fin]))
+
+    if progress_cb:
+        progress_cb(
+            0,
+            total_bloques,
+            f"Analizando {total_imgs} capturas en paralelo ({total_bloques} bloques)...",
         )
+
+    resultados_por_bloque: List[Optional[Dict[str, Any]]] = [None] * total_bloques
+    max_workers = min(3, total_bloques)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futuros = {
+            pool.submit(
+                _llamar_gemini_lote_imagenes,
+                lote,
+                origen_label=f"{origen_label} (bloque {b_idx + 1}/{total_bloques})",
+                start_idx=ini,
+                frente_sugerido=frente_sugerido,
+                notas_auditor=notas_auditor,
+                texto_complementario=texto_complementario if b_idx == 0 else "",
+                client=client,
+            ): b_idx
+            for b_idx, ini, lote in bloques
+        }
+        completados = 0
+        for fut in as_completed(futuros):
+            b_idx = futuros[fut]
+            resultados_por_bloque[b_idx] = fut.result()
+            completados += 1
+            if progress_cb:
+                progress_cb(
+                    completados,
+                    total_bloques,
+                    f"Analizando en paralelo ({completados}/{total_bloques} bloques listos · {total_imgs} capturas)...",
+                )
+
+    todos_casos: List[Dict[str, Any]] = []
+    resumenes: List[str] = []
+    for res in resultados_por_bloque:
+        if not res:
+            continue
         res_txt = str(res.get("resumenMuestra") or "").strip()
         if res_txt:
             resumenes.append(res_txt)
@@ -1157,7 +1223,7 @@ TEXTO DEL DOCUMENTO WORD:
     client = obtener_cliente_gemini()
     resp = None
     last_err: Optional[Exception] = None
-    for modelo in ("gemini-4-hydrogen", "gemini-3.5-flash-lite"):
+    for modelo in ("gemini-3.5-flash-lite", "gemini-4-hydrogen"):
         try:
             resp = client.models.generate_content(
                 model=modelo,
@@ -1167,7 +1233,7 @@ TEXTO DEL DOCUMENTO WORD:
             break
         except Exception as exc:
             last_err = exc
-            if "503" not in str(exc) and "UNAVAILABLE" not in str(exc):
+            if not _error_reintentable_gemini(exc):
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
@@ -1812,9 +1878,10 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                             imgs_payload: List[Dict[str, Any]] = []
                             for f_img in archivos_img:
                                 pil_i = Image.open(io.BytesIO(f_img.getvalue()))
-                                if pil_i.mode not in ("RGB", "RGBA"):
-                                    pil_i = pil_i.convert("RGB")
-                                imgs_payload.append({"name": f_img.name, "image": pil_i})
+                                imgs_payload.append({
+                                    "name": f_img.name,
+                                    "jpeg_bytes": _optimizar_pil_a_jpeg_bytes(pil_i),
+                                })
                             ev_res_multi = evaluar_imagenes_lote_gemini(
                                 imgs_payload,
                                 frente_sugerido=frente_hint_val,

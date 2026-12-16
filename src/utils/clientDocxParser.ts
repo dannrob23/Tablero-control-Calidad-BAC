@@ -62,15 +62,15 @@ export async function optimizeDataUrlForBatch(
   approxBytes: number
 ): Promise<{ dataUrl: string; mimeType: string; sizeKb: number }> {
   const rawSizeKb = Math.max(1, Math.round(approxBytes / 1024));
-  // Keep smaller images untouched; compress only large >1.1MB images so chunks stay under Cloud Run proxy limits
-  if (approxBytes <= 1.1 * 1024 * 1024 || typeof Image === 'undefined') {
+  // Fast path for already compact screenshots (<220KB); compress larger images to max 1450px JPEG so 15-30+ photos upload & analyze 5-10x faster
+  if (approxBytes <= 220 * 1024 || typeof Image === 'undefined') {
     return { dataUrl, mimeType, sizeKb: rawSizeKb };
   }
 
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1900;
+      const maxDim = 1450;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(img.width * scale));
@@ -80,17 +80,46 @@ export async function optimizeDataUrlForBatch(
         resolve({ dataUrl, mimeType, sizeKb: rawSizeKb });
         return;
       }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const outUrl = canvas.toDataURL('image/jpeg', 0.88);
+      const outUrl = canvas.toDataURL('image/jpeg', 0.84);
+      const outSizeKb = Math.max(1, Math.round((outUrl.length * 0.75) / 1024));
+      if (outSizeKb >= rawSizeKb && scale >= 1) {
+        resolve({ dataUrl, mimeType, sizeKb: rawSizeKb });
+        return;
+      }
       resolve({
         dataUrl: outUrl,
         mimeType: 'image/jpeg',
-        sizeKb: Math.max(1, Math.round((outUrl.length * 0.75) / 1024)),
+        sizeKb: outSizeKb,
       });
     };
     img.onerror = () => resolve({ dataUrl, mimeType, sizeKb: rawSizeKb });
     img.src = dataUrl;
   });
+}
+
+export async function optimizeImageFileForBatch(
+  file: File
+): Promise<{ dataUrl: string; mimeType: string; sizeKb: number }> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error(`No se pudo leer ${file.name}`));
+      }
+    };
+    reader.onerror = () => reject(new Error(`Error leyendo ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+  return optimizeDataUrlForBatch(
+    rawDataUrl,
+    file.type || 'image/png',
+    file.size
+  );
 }
 
 export async function extractDocxInBrowser(
@@ -141,8 +170,8 @@ export async function extractDocxInBrowser(
     .sort(naturalCompare);
   orderedPaths.push(...remainingMedia);
 
-  const images: ClientDocxImage[] = [];
   const skippedNonRaster: string[] = [];
+  const rasterEntries: Array<{ baseName: string; mimeType: string; entry: JSZip.JSZipObject }> = [];
 
   for (const mediaPath of orderedPaths) {
     const entry = zip.file(mediaPath);
@@ -154,18 +183,26 @@ export async function extractDocxInBrowser(
       skippedNonRaster.push(baseName);
       continue;
     }
-    const base64 = await entry.async('base64');
-    if (!base64) continue;
-    const approxBytes = Math.round((base64.length * 3) / 4);
-    const rawDataUrl = `data:${mimeType};base64,${base64}`;
-    const opt = await optimizeDataUrlForBatch(rawDataUrl, mimeType, approxBytes);
-    images.push({
-      name: baseName,
-      mimeType: opt.mimeType,
-      dataUrl: opt.dataUrl,
-      sizeKb: opt.sizeKb,
-    });
+    rasterEntries.push({ baseName, mimeType, entry });
   }
+
+  const images = (
+    await Promise.all(
+      rasterEntries.map(async ({ baseName, mimeType, entry }) => {
+        const base64 = await entry.async('base64');
+        if (!base64) return null;
+        const approxBytes = Math.round((base64.length * 3) / 4);
+        const rawDataUrl = `data:${mimeType};base64,${base64}`;
+        const opt = await optimizeDataUrlForBatch(rawDataUrl, mimeType, approxBytes);
+        return {
+          name: baseName,
+          mimeType: opt.mimeType,
+          dataUrl: opt.dataUrl,
+          sizeKb: opt.sizeKb,
+        } satisfies ClientDocxImage;
+      })
+    )
+  ).filter((item): item is ClientDocxImage => item !== null);
 
   return { text, images, skippedNonRaster };
 }

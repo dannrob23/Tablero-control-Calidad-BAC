@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   getIsoWeekPeriod,
   normalizeEvaluatedTicket,
@@ -44,25 +44,57 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 async function generateWithModelFallback<T>(
-  fn: (model: string) => Promise<T>
+  fn: (model: string, extraConfig: Record<string, unknown>) => Promise<T>,
+  preferFast = false
 ): Promise<T> {
-  const models = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+  const models = preferFast
+    ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
+    : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
   let lastError: unknown;
   for (let i = 0; i < models.length; i += 1) {
+    const model = models[i];
+    const extraConfig: Record<string, unknown> =
+      model === 'gemini-4-hydrogen'
+        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+        : {};
     try {
-      return await fn(models[i]);
+      return await fn(model, extraConfig);
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const transient =
-        msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
-      if (!transient || i === models.length - 1) {
+      const retryable =
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('429') ||
+        msg.includes('404') ||
+        msg.includes('400');
+      if (!retryable || i === models.length - 1) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, 400));
     }
   }
   throw lastError;
+}
+
+async function runWithConcurrency<T>(
+  tasks: Array<() => Promise<T>>,
+  concurrency = 3
+): Promise<T[]> {
+  const results = new Array<T>(tasks.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, tasks.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= tasks.length) break;
+        results[idx] = await tasks[idx]();
+      }
+    })
+  );
+  return results;
 }
 
 function safeParseAiJson<T = Record<string, unknown>>(raw: string | undefined): T {
@@ -196,22 +228,21 @@ async function evaluateImageChunkWithGemini(opts: {
 
   const prompt = `Eres un Auditor Senior de Calidad ITSM/ANS.
 Analiza TODAS las imágenes adjuntas correspondientes a ${opts.sourceLabel}.
-Puede haber 1 caso por imagen o más de un caso en una misma captura. Identifica cada caso/ticket por separado en orden de aparición y audítalo según las reglas ITSM/ANS:
-- Mesa de Ayuda: tiempo de escalamiento <= 15 minutos desde la hora de recepción.
+Identifica cada caso/ticket por separado en orden de aparición y audítalo según las reglas ITSM/ANS:
+- Mesa de Ayuda: escalamiento <= 15 minutos desde la hora de recepción.
 - Soporte en Sitio: primera nota/respuesta en sitio < 60 minutos desde la hora de recepción.
 - Uso de plantilla estándar ("Cumple", "Parcial" o "No Cumple").
 - Ortografía y coherencia ("Cumple", "Con Observaciones" o "No Cumple").
 - Evidencia adjunta ("Sí", "No" o "N/A") y estado del ticket ("Abierto", "En espera" o "Cerrado").
-- Si falta la fecha en algún pantallazo, usa ${today} e indícalo en el hallazgo. Si falta una hora exacta, estima razonablemente o deja constancia en "hallazgoDetalle".
-- En "paginaReferencia", indica el nombre de la captura o referencia de imagen correspondiente.
-- Para CADA caso detectado, genera una "plantillaGenerada" completa lista para copiar en la herramienta ITSM (Mesa de Ayuda o Soporte en Sitio).
-- Redacta un "resumenMuestra" ejecutivo (2 a 4 líneas) consolidando este bloque de casos.
+- Si falta fecha en la captura, usa ${today} e indícalo brevemente en hallazgoDetalle.
+- En "paginaReferencia", indica el nombre de la captura correspondiente.
+- Sé concreto y directo: "hallazgoDetalle", "accionRecomendada" y "resumenEvaluacion" en 1-2 frases; "plantillaGenerada" compacta (6-8 líneas estándar ITSM listas para copiar); "resumenMuestra" ejecutivo en 2 líneas.
 ${OFFICIAL_ROSTER_GUIDE}
 Imágenes incluidas en este bloque:
 ${imageManifest}
-${opts.extraTextContext ? `\nTexto complementario extraído del documento Word:\n${opts.extraTextContext.slice(0, 8000)}` : ''}
-${opts.frontHint ? `Sugerencia general de frente del auditor: ${opts.frontHint}` : ''}
-${opts.auditorNotes ? `Instrucciones o foco del auditor: ${opts.auditorNotes}` : ''}`;
+${opts.extraTextContext ? `\nTexto complementario del Word:\n${opts.extraTextContext.slice(0, 6000)}` : ''}
+${opts.frontHint ? `Sugerencia de frente: ${opts.frontHint}` : ''}
+${opts.auditorNotes ? `Notas del auditor: ${opts.auditorNotes}` : ''}`;
 
   const parts: Array<
     | { inlineData: { mimeType: string; data: string } }
@@ -224,15 +255,18 @@ ${opts.auditorNotes ? `Instrucciones o foco del auditor: ${opts.auditorNotes}` :
   }));
   parts.push({ text: prompt });
 
-  const response = await generateWithModelFallback((model) =>
-    ai.models.generateContent({
-      model,
-      contents: { parts },
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
-      },
-    })
+  const response = await generateWithModelFallback(
+    (model, extraConfig) =>
+      ai.models.generateContent({
+        model,
+        contents: { parts },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
+          ...extraConfig,
+        },
+      }),
+    true
   );
 
   const parsed = safeParseAiJson<{
@@ -313,15 +347,18 @@ ${opts.text.slice(0, 28000)}`;
     );
   } else {
     const ai = getGeminiClient();
-    const response = await generateWithModelFallback((model) =>
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
-        },
-      })
+    const response = await generateWithModelFallback(
+      (model, extraConfig) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: MULTI_CASE_RESPONSE_SCHEMA,
+            ...extraConfig,
+          },
+        }),
+      true
     );
     parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(response.text);
   }
@@ -367,56 +404,59 @@ ${OFFICIAL_ROSTER_GUIDE}
 ${frontHint ? `Sugerencia de frente del auditor: ${frontHint}` : ''}
 ${auditorNotes ? `Notas adicionales del auditor: ${auditorNotes}` : ''}`;
 
-      const response = await generateWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: validMime,
-                data: cleanBase64,
+      const response = await generateWithModelFallback(
+        (model, extraConfig) =>
+          ai.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: validMime,
+                    data: cleanBase64,
+                  },
+                },
+                { text: prompt },
+              ],
+            },
+            config: {
+              responseMimeType: 'application/json',
+              ...extraConfig,
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  ticketId: { type: Type.STRING },
+                  fechaAuditoria: { type: Type.STRING },
+                  sitioRegional: { type: Type.STRING },
+                  frente: { type: Type.STRING },
+                  responsable: { type: Type.STRING },
+                  horaRecepcion: { type: Type.STRING },
+                  horaAtencion: { type: Type.STRING },
+                  usoPlantilla: { type: Type.STRING },
+                  ortografiaCoherencia: { type: Type.STRING },
+                  evidenciaAdjunta: { type: Type.STRING },
+                  estadoTicket: { type: Type.STRING },
+                  hallazgoDetalle: { type: Type.STRING },
+                  accionRecomendada: { type: Type.STRING },
+                  resumenEvaluacion: { type: Type.STRING },
+                  plantillaGenerada: { type: Type.STRING },
+                },
+                required: [
+                  'ticketId',
+                  'frente',
+                  'usoPlantilla',
+                  'ortografiaCoherencia',
+                  'evidenciaAdjunta',
+                  'estadoTicket',
+                  'hallazgoDetalle',
+                  'accionRecomendada',
+                  'resumenEvaluacion',
+                  'plantillaGenerada',
+                ],
               },
             },
-            { text: prompt },
-          ],
-        },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              ticketId: { type: Type.STRING },
-              fechaAuditoria: { type: Type.STRING },
-              sitioRegional: { type: Type.STRING },
-              frente: { type: Type.STRING },
-              responsable: { type: Type.STRING },
-              horaRecepcion: { type: Type.STRING },
-              horaAtencion: { type: Type.STRING },
-              usoPlantilla: { type: Type.STRING },
-              ortografiaCoherencia: { type: Type.STRING },
-              evidenciaAdjunta: { type: Type.STRING },
-              estadoTicket: { type: Type.STRING },
-              hallazgoDetalle: { type: Type.STRING },
-              accionRecomendada: { type: Type.STRING },
-              resumenEvaluacion: { type: Type.STRING },
-              plantillaGenerada: { type: Type.STRING },
-            },
-            required: [
-              'ticketId',
-              'frente',
-              'usoPlantilla',
-              'ortografiaCoherencia',
-              'evidenciaAdjunta',
-              'estadoTicket',
-              'hallazgoDetalle',
-              'accionRecomendada',
-              'resumenEvaluacion',
-              'plantillaGenerada',
-            ],
-          },
-        },
-        })
+          }),
+        true
       );
 
       const parsed = safeParseAiJson<Record<string, unknown>>(response.text) as Record<string, string>;
@@ -467,68 +507,71 @@ ${OFFICIAL_ROSTER_GUIDE}
 ${frontHint ? `Sugerencia general de frente del auditor: ${frontHint}` : ''}
 ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
 
-      const response = await generateWithModelFallback((model) =>
-        ai.models.generateContent({
-          model,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: 'application/pdf',
-                  data: cleanBase64,
-                },
-              },
-              { text: prompt },
-            ],
-          },
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                resumenMuestra: { type: Type.STRING },
-                cases: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      caseNumber: { type: Type.INTEGER },
-                      paginaReferencia: { type: Type.STRING },
-                      ticketId: { type: Type.STRING },
-                      fechaAuditoria: { type: Type.STRING },
-                      sitioRegional: { type: Type.STRING },
-                      frente: { type: Type.STRING },
-                      responsable: { type: Type.STRING },
-                      horaRecepcion: { type: Type.STRING },
-                      horaAtencion: { type: Type.STRING },
-                      usoPlantilla: { type: Type.STRING },
-                      ortografiaCoherencia: { type: Type.STRING },
-                      evidenciaAdjunta: { type: Type.STRING },
-                      estadoTicket: { type: Type.STRING },
-                      hallazgoDetalle: { type: Type.STRING },
-                      accionRecomendada: { type: Type.STRING },
-                      resumenEvaluacion: { type: Type.STRING },
-                      plantillaGenerada: { type: Type.STRING },
-                    },
-                    required: [
-                      'ticketId',
-                      'frente',
-                      'usoPlantilla',
-                      'ortografiaCoherencia',
-                      'evidenciaAdjunta',
-                      'estadoTicket',
-                      'hallazgoDetalle',
-                      'accionRecomendada',
-                      'resumenEvaluacion',
-                      'plantillaGenerada',
-                    ],
+      const response = await generateWithModelFallback(
+        (model, extraConfig) =>
+          ai.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'application/pdf',
+                    data: cleanBase64,
                   },
                 },
-              },
-              required: ['resumenMuestra', 'cases'],
+                { text: prompt },
+              ],
             },
-          },
-        })
+            config: {
+              responseMimeType: 'application/json',
+              ...extraConfig,
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  resumenMuestra: { type: Type.STRING },
+                  cases: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        caseNumber: { type: Type.INTEGER },
+                        paginaReferencia: { type: Type.STRING },
+                        ticketId: { type: Type.STRING },
+                        fechaAuditoria: { type: Type.STRING },
+                        sitioRegional: { type: Type.STRING },
+                        frente: { type: Type.STRING },
+                        responsable: { type: Type.STRING },
+                        horaRecepcion: { type: Type.STRING },
+                        horaAtencion: { type: Type.STRING },
+                        usoPlantilla: { type: Type.STRING },
+                        ortografiaCoherencia: { type: Type.STRING },
+                        evidenciaAdjunta: { type: Type.STRING },
+                        estadoTicket: { type: Type.STRING },
+                        hallazgoDetalle: { type: Type.STRING },
+                        accionRecomendada: { type: Type.STRING },
+                        resumenEvaluacion: { type: Type.STRING },
+                        plantillaGenerada: { type: Type.STRING },
+                      },
+                      required: [
+                        'ticketId',
+                        'frente',
+                        'usoPlantilla',
+                        'ortografiaCoherencia',
+                        'evidenciaAdjunta',
+                        'estadoTicket',
+                        'hallazgoDetalle',
+                        'accionRecomendada',
+                        'resumenEvaluacion',
+                        'plantillaGenerada',
+                      ],
+                    },
+                  },
+                },
+                required: ['resumenMuestra', 'cases'],
+              },
+            },
+          }),
+        true
       );
 
       const parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(response.text);
@@ -625,27 +668,41 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
       }
 
       const chunkSize = 4;
+      const chunkTasks: Array<() => Promise<Awaited<ReturnType<typeof evaluateImageChunkWithGemini>>>> = [];
+      for (let offset = 0; offset < normalizedImages.length; offset += chunkSize) {
+        const chunk = normalizedImages.slice(offset, offset + chunkSize);
+        const isFirst = offset === 0;
+        const localOffset = offset;
+        chunkTasks.push(() =>
+          evaluateImageChunkWithGemini({
+            images: chunk,
+            frontHint: typeof frontHint === 'string' ? frontHint : '',
+            auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+            extraTextContext:
+              isFirst && typeof extraTextContext === 'string'
+                ? extraTextContext
+                : undefined,
+            sourceLabel:
+              typeof sourceLabel === 'string' && sourceLabel.trim()
+                ? sourceLabel.trim()
+                : `lote de pantallazos (${chunk.length} capturas)`,
+            startIndex: Number(startIndex) + localOffset,
+          })
+        );
+      }
+
+      const chunkResults = await runWithConcurrency(chunkTasks, 3);
       const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
       const summaries: string[] = [];
 
-      for (let offset = 0; offset < normalizedImages.length; offset += chunkSize) {
-        const chunk = normalizedImages.slice(offset, offset + chunkSize);
-        const result = await evaluateImageChunkWithGemini({
-          images: chunk,
-          frontHint: typeof frontHint === 'string' ? frontHint : '',
-          auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
-          extraTextContext:
-            offset === 0 && typeof extraTextContext === 'string'
-              ? extraTextContext
-              : undefined,
-          sourceLabel:
-            typeof sourceLabel === 'string' && sourceLabel.trim()
-              ? sourceLabel.trim()
-              : `lote de pantallazos (${chunk.length} capturas)`,
-          startIndex: Number(startIndex) + allCases.length,
-        });
+      for (const result of chunkResults) {
         if (result.resumenMuestra) summaries.push(result.resumenMuestra);
-        allCases.push(...result.cases);
+        for (const item of result.cases) {
+          allCases.push({
+            ...item,
+            caseNumber: Number(startIndex) + allCases.length + 1,
+          });
+        }
       }
 
       res.json({
@@ -769,21 +826,35 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         }
 
         const chunkSize = 4;
-        const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
-        const summaries: string[] = [];
-
+        const wordTasks: Array<() => Promise<Awaited<ReturnType<typeof evaluateImageChunkWithGemini>>>> = [];
         for (let offset = 0; offset < images.length; offset += chunkSize) {
           const chunk = images.slice(offset, offset + chunkSize);
-          const chunkRes = await evaluateImageChunkWithGemini({
-            images: chunk,
-            frontHint: typeof frontHint === 'string' ? frontHint : '',
-            auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
-            extraTextContext: offset === 0 ? text : undefined,
-            sourceLabel: `documento Word "${safeName}" (imágenes originales sin compresión PDF, bloque ${Math.floor(offset / chunkSize) + 1})`,
-            startIndex: allCases.length,
-          });
+          const isFirst = offset === 0;
+          const localOffset = offset;
+          const blockNum = Math.floor(offset / chunkSize) + 1;
+          wordTasks.push(() =>
+            evaluateImageChunkWithGemini({
+              images: chunk,
+              frontHint: typeof frontHint === 'string' ? frontHint : '',
+              auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+              extraTextContext: isFirst ? text : undefined,
+              sourceLabel: `documento Word "${safeName}" (imágenes originales sin compresión PDF, bloque ${blockNum})`,
+              startIndex: localOffset,
+            })
+          );
+        }
+
+        const chunkResults = await runWithConcurrency(wordTasks, 3);
+        const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
+        const summaries: string[] = [];
+        for (const chunkRes of chunkResults) {
           if (chunkRes.resumenMuestra) summaries.push(chunkRes.resumenMuestra);
-          allCases.push(...chunkRes.cases);
+          for (const item of chunkRes.cases) {
+            allCases.push({
+              ...item,
+              caseNumber: allCases.length + 1,
+            });
+          }
         }
 
         const summaryNote =
@@ -896,12 +967,13 @@ ${reportText.slice(0, 30000)}`;
         );
       } else {
         const ai = getGeminiClient();
-        const response = await generateWithModelFallback((model) =>
+        const response = await generateWithModelFallback((model, extraConfig) =>
           ai.models.generateContent({
             model,
             contents: prompt,
             config: {
               responseMimeType: 'application/json',
+              ...extraConfig,
               responseSchema: {
                 type: Type.OBJECT,
                 properties: {

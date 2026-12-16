@@ -57,6 +57,7 @@ import {
 } from '../utils/reportGenerators';
 import {
   extractDocxInBrowser,
+  optimizeImageFileForBatch,
   safeParseJsonResponse,
 } from '../utils/clientDocxParser';
 
@@ -128,62 +129,6 @@ async function readFileAsDataUrl(file: File): Promise<string> {
     };
     reader.onerror = () => reject(new Error(`Error leyendo ${file.name}`));
     reader.readAsDataURL(file);
-  });
-}
-
-async function optimizeScreenshotForBatch(
-  file: File
-): Promise<{ dataUrl: string; mimeType: string; sizeKb: number }> {
-  const rawDataUrl = await readFileAsDataUrl(file);
-  const rawSizeKb = Math.max(1, Math.round(file.size / 1024));
-  // Only downscale huge screenshots (>1.1MB) so 15-30+ photos stay fast & under Cloud Run limits without losing timestamp legibility
-  if (file.size <= 1.1 * 1024 * 1024) {
-    return {
-      dataUrl: rawDataUrl,
-      mimeType: file.type || 'image/png',
-      sizeKb: rawSizeKb,
-    };
-  }
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const maxDim = 1900;
-      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-      if (scale >= 1) {
-        resolve({
-          dataUrl: rawDataUrl,
-          mimeType: file.type || 'image/png',
-          sizeKb: rawSizeKb,
-        });
-        return;
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        resolve({
-          dataUrl: rawDataUrl,
-          mimeType: file.type || 'image/png',
-          sizeKb: rawSizeKb,
-        });
-        return;
-      }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const outUrl = canvas.toDataURL('image/jpeg', 0.88);
-      resolve({
-        dataUrl: outUrl,
-        mimeType: 'image/jpeg',
-        sizeKb: Math.max(1, Math.round((outUrl.length * 0.75) / 1024)),
-      });
-    };
-    img.onerror = () =>
-      resolve({
-        dataUrl: rawDataUrl,
-        mimeType: file.type || 'image/png',
-        sizeKb: rawSizeKb,
-      });
-    img.src = rawDataUrl;
   });
 }
 
@@ -501,7 +446,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
 
     const optimized = await Promise.all(
       imageFiles.map(async (file, idx) => {
-        const opt = await optimizeScreenshotForBatch(file);
+        const opt = await optimizeImageFileForBatch(file);
         return {
           id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
           dataUrl: opt.dataUrl,
@@ -830,68 +775,97 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           'Pantallazo'
         );
       } else {
-        // Batch mode (2, 15, 20, 30+ images or Word .docx images): process cleanly in chunks of 3 photos
-        const chunkSize = 3;
+        // Batch mode (2, 15, 20, 30+ images or Word .docx images): process in chunks of 4 photos with 3x parallel workers
+        const chunkSize = 4;
         const totalImages = queuedImages.length;
         const totalChunks = Math.ceil(totalImages / chunkSize);
-        const collectedCases: Array<{
+        type BatchApiCase = {
           caseNumber?: number;
           paginaReferencia?: string;
           resumenEvaluacion?: string;
           plantillaGenerada?: string;
           ticket: AuditTicket;
-        }> = [];
-        const chunkSummaries: string[] = [];
+        };
+        const chunkResults = new Array<{
+          summary: string;
+          cases: BatchApiCase[];
+        }>(totalChunks);
 
-        for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx += 1) {
-          const start = chunkIdx * chunkSize;
-          const end = Math.min(start + chunkSize, totalImages);
-          setEvalProgressMsg(
-            `Analizando bloque ${chunkIdx + 1} de ${totalChunks} (capturas ${start + 1}–${end} de ${totalImages})...`
-          );
-          const slice = queuedImages.slice(start, end);
-          const resp = await fetch('/api/audit/evaluate-images-batch', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              images: slice.map((item) => ({
-                imageBase64: item.dataUrl,
-                mimeType: item.mimeType,
-                fileName: item.fileName,
-              })),
-              frontHint,
-              auditorNotes,
-              startIndex: collectedCases.length,
-              ...(chunkIdx === 0 && wordTextContext
-                ? {
-                    extraTextContext: wordTextContext,
-                    sourceLabel: `documento Word "${uploadedFileName}" (imágenes originales sin compresión PDF)`,
-                  }
-                : {}),
-            }),
-          });
-          const data = await safeParseJsonResponse<{
-            error?: string;
-            resumenMuestra?: string;
-            cases?: Array<{
-              caseNumber?: number;
-              paginaReferencia?: string;
-              resumenEvaluacion?: string;
-              plantillaGenerada?: string;
-              ticket: AuditTicket;
-            }>;
-          }>(resp);
-          if (!resp.ok) {
-            throw new Error(
-              data.error ||
-                `Error evaluando el bloque ${chunkIdx + 1} de ${totalChunks}.`
-            );
-          }
-          if (typeof data.resumenMuestra === 'string' && data.resumenMuestra.trim()) {
-            chunkSummaries.push(data.resumenMuestra.trim());
-          }
-          if (Array.isArray(data.cases)) {
-            collectedCases.push(...data.cases);
+        let completedChunks = 0;
+        let nextChunkCursor = 0;
+        const concurrency = Math.min(3, totalChunks);
+
+        setEvalProgressMsg(
+          `Analizando ${totalImages} capturas en paralelo (${totalChunks} ${totalChunks === 1 ? 'bloque' : 'bloques'})...`
+        );
+
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (true) {
+              const chunkIdx = nextChunkCursor;
+              nextChunkCursor += 1;
+              if (chunkIdx >= totalChunks) break;
+
+              const start = chunkIdx * chunkSize;
+              const end = Math.min(start + chunkSize, totalImages);
+              const slice = queuedImages.slice(start, end);
+
+              const resp = await fetch('/api/audit/evaluate-images-batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  images: slice.map((item) => ({
+                    imageBase64: item.dataUrl,
+                    mimeType: item.mimeType,
+                    fileName: item.fileName,
+                  })),
+                  frontHint,
+                  auditorNotes,
+                  startIndex: start,
+                  ...(chunkIdx === 0 && wordTextContext
+                    ? {
+                        extraTextContext: wordTextContext,
+                        sourceLabel: `documento Word "${uploadedFileName}" (imágenes originales sin compresión PDF)`,
+                      }
+                    : {}),
+                }),
+              });
+              const data = await safeParseJsonResponse<{
+                error?: string;
+                resumenMuestra?: string;
+                cases?: BatchApiCase[];
+              }>(resp);
+              if (!resp.ok) {
+                throw new Error(
+                  data.error ||
+                    `Error evaluando el bloque ${chunkIdx + 1} de ${totalChunks}.`
+                );
+              }
+              chunkResults[chunkIdx] = {
+                summary:
+                  typeof data.resumenMuestra === 'string'
+                    ? data.resumenMuestra.trim()
+                    : '',
+                cases: Array.isArray(data.cases) ? data.cases : [],
+              };
+              completedChunks += 1;
+              setEvalProgressMsg(
+                `Analizando en paralelo (${completedChunks}/${totalChunks} bloques listos · ${totalImages} capturas)...`
+              );
+            }
+          })
+        );
+
+        const collectedCases: BatchApiCase[] = [];
+        const chunkSummaries: string[] = [];
+        for (const chunkRes of chunkResults) {
+          if (!chunkRes) continue;
+          if (chunkRes.summary) chunkSummaries.push(chunkRes.summary);
+          for (const item of chunkRes.cases) {
+            collectedCases.push({
+              ...item,
+              caseNumber: collectedCases.length + 1,
+            });
           }
         }
 
@@ -1626,7 +1600,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
                     1. Sube directamente tu documento <strong>Word (.docx / .doc)</strong> para extraer las capturas originales con máxima nitidez (sin pérdida por conversión a PDF), o selecciona un <strong>lote completo de 15+ fotos</strong> a la vez.
                   </p>
                   <p>
-                    2. La aplicación procesa cada bloque automáticamente, detecta cada ticket por separado, evalúa tiempos ANS (≤ 15 min Mesa de Ayuda / &lt; 60 min Soporte en Sitio), plantilla, ortografía y evidencia, y genera la plantilla ITSM estandarizada.
+                    2. La aplicación optimiza y procesa los bloques en paralelo en segundos, detecta cada ticket por separado, evalúa tiempos ANS (≤ 15 min Mesa de Ayuda / &lt; 60 min Soporte en Sitio), plantilla, ortografía y evidencia, y genera la plantilla ITSM estandarizada.
                   </p>
                   <p>
                     3. Todos los resultados llegan primero a esta <strong>bandeja de revisión editable</strong>: podrás ajustar hallazgos y plantillas, descargar el informe ejecutivo PDF + Word Colsof y guardar todo en el tablero.
