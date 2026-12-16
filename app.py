@@ -754,6 +754,23 @@ def obtener_cliente_gemini() -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+def _parse_json_ia(raw_text: Optional[str]) -> Dict[str, Any]:
+    """Limpia bloques markdown y extrae un JSON válido de respuestas Gemini/DeepSeek."""
+    limpio = (raw_text or "{}").strip()
+    limpio = re.sub(r"^```(?:json)?\s*", "", limpio, flags=re.IGNORECASE)
+    limpio = re.sub(r"\s*```$", "", limpio).strip()
+    if not limpio:
+        return {}
+    try:
+        return json.loads(limpio)
+    except Exception:
+        ini = limpio.find("{")
+        fin = limpio.rfind("}")
+        if ini >= 0 and fin > ini:
+            return json.loads(limpio[ini : fin + 1])
+        raise RuntimeError(f"La respuesta de IA no tuvo JSON válido: {limpio[:160]}")
+
+
 def _llamar_deepseek_json(prompt: str, system_prompt: str = "") -> Dict[str, Any]:
     """Llama a la API de DeepSeek (OpenAI-compatible) forzando salida JSON."""
     api_key = _obtener_deepseek_key()
@@ -789,9 +806,12 @@ def _llamar_deepseek_json(prompt: str, system_prompt: str = "") -> Dict[str, Any
     if resp.status_code == 401:
         raise RuntimeError("DEEPSEEK_API_KEY inválida o expirada (401 Unauthorized). Verifica tu clave en Settings → Secrets.")
     resp.raise_for_status()
-    data = resp.json()
+    try:
+        data = resp.json()
+    except Exception:
+        raise RuntimeError(f"DeepSeek devolvió una respuesta no JSON (HTTP {resp.status_code}): {resp.text[:160]}")
     contenido = data["choices"][0]["message"]["content"]
-    return json.loads(contenido.strip())
+    return _parse_json_ia(contenido)
 
 
 def _extraer_texto_pdf(pdf_bytes: bytes) -> str:
@@ -843,7 +863,7 @@ hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada."""
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
-    return json.loads((resp.text or "{}").strip())
+    return _parse_json_ia(resp.text)
 
 
 def evaluar_pdf_casos_gemini(
@@ -893,7 +913,7 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
-    return json.loads((resp.text or "{}").strip())
+    return _parse_json_ia(resp.text)
 
 
 def _orden_natural(clave: str) -> List[Any]:
@@ -966,6 +986,8 @@ def extraer_contenido_docx(docx_bytes: bytes) -> Dict[str, Any]:
                 pil_img = Image.open(io.BytesIO(raw_img))
                 if pil_img.mode not in ("RGB", "RGBA"):
                     pil_img = pil_img.convert("RGB")
+                if max(pil_img.size) > 1900:
+                    pil_img.thumbnail((1900, 1900), Image.Resampling.LANCZOS)
                 imagenes.append({"name": nombre, "image": pil_img})
             except Exception:
                 omitidas_vector.append(nombre)
@@ -1046,7 +1068,7 @@ ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRec
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
-    return json.loads((resp.text or "{}").strip())
+    return _parse_json_ia(resp.text)
 
 
 def evaluar_imagenes_lote_gemini(
@@ -1057,12 +1079,12 @@ def evaluar_imagenes_lote_gemini(
     texto_complementario: str = "",
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Evalúa un lote ilimitado de capturas (15, 20, 30+ fotos) en bloques de 4 imágenes."""
+    """Evalúa un lote ilimitado de capturas (15, 20, 30+ fotos) en bloques de 3 imágenes."""
     if not _obtener_gemini_key():
         raise RuntimeError(
             "El análisis visual de pantallazos requiere GEMINI_API_KEY en Settings → Secrets (DeepSeek solo analiza texto)."
         )
-    chunk_size = 4
+    chunk_size = 3
     total_imgs = len(imagenes_info)
     total_bloques = max(1, (total_imgs + chunk_size - 1) // chunk_size)
     todos_casos: List[Dict[str, Any]] = []
@@ -1149,7 +1171,7 @@ TEXTO DEL DOCUMENTO WORD:
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
-    return json.loads((resp.text or "{}").strip())
+    return _parse_json_ia(resp.text)
 
 
 def evaluar_word_casos_ia(
@@ -1243,7 +1265,7 @@ INFORME:
                 raise
     if resp is None:
         raise last_err or RuntimeError("No se pudo obtener respuesta de Gemini.")
-    return json.loads((resp.text or "{}").strip())
+    return _parse_json_ia(resp.text)
 
 
 def actualizar_celda_por_id(

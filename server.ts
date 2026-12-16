@@ -65,6 +65,25 @@ async function generateWithModelFallback<T>(
   throw lastError;
 }
 
+function safeParseAiJson<T = Record<string, unknown>>(raw: string | undefined): T {
+  const cleaned = (raw ?? '{}')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return {} as T;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error('La respuesta del modelo de IA no tuvo formato JSON válido.');
+  }
+}
+
 function formatGeminiError(error: unknown, fallback: string): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : String(error || fallback);
   if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
@@ -216,10 +235,10 @@ ${opts.auditorNotes ? `Instrucciones o foco del auditor: ${opts.auditorNotes}` :
     })
   );
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+  const parsed = safeParseAiJson<{
     resumenMuestra?: string;
     cases?: unknown[];
-  };
+  }>(response.text);
   const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
   const cases = mapNormalizedMultiCases(
     rawCases,
@@ -289,7 +308,9 @@ ${opts.text.slice(0, 28000)}`;
     const dsJson = (await dsRes.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    parsed = JSON.parse((dsJson.choices?.[0]?.message?.content ?? '{}').trim());
+    parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(
+      dsJson.choices?.[0]?.message?.content
+    );
   } else {
     const ai = getGeminiClient();
     const response = await generateWithModelFallback((model) =>
@@ -302,7 +323,7 @@ ${opts.text.slice(0, 28000)}`;
         },
       })
     );
-    parsed = JSON.parse((response.text ?? '{}').trim());
+    parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(response.text);
   }
 
   const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
@@ -398,7 +419,7 @@ ${auditorNotes ? `Notas adicionales del auditor: ${auditorNotes}` : ''}`;
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = safeParseAiJson<Record<string, unknown>>(response.text) as Record<string, string>;
       const ticket = normalizeEvaluatedTicket(parsed, 'screenshot_ai', 'SCR');
 
       res.json({
@@ -510,10 +531,11 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(response.text);
       const rawCases = Array.isArray(parsed.cases) ? parsed.cases : [];
 
-      const cases = rawCases.map((item: Record<string, unknown>, idx: number) => {
+      const cases = rawCases.map((rawItem: unknown, idx: number) => {
+        const item = (rawItem ?? {}) as Record<string, unknown>;
         const normalized = normalizeEvaluatedTicket(
           item as Record<string, string>,
           'screenshot_ai',
@@ -558,10 +580,17 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
     }
   });
 
-  // 1c. Evaluar lote ilimitado de pantallazos (ej. 15, 20, 30+ fotos semanales)
+  // 1c. Evaluar lote ilimitado de pantallazos (ej. 15, 20, 30+ fotos semanales o capturas extraídas de Word)
   app.post('/api/audit/evaluate-images-batch', async (req, res) => {
     try {
-      const { images, frontHint, auditorNotes, startIndex = 0 } = req.body ?? {};
+      const {
+        images,
+        frontHint,
+        auditorNotes,
+        startIndex = 0,
+        extraTextContext,
+        sourceLabel,
+      } = req.body ?? {};
       if (!Array.isArray(images) || images.length === 0) {
         res.status(400).json({ error: 'Debes adjuntar al menos una imagen para auditar el lote.' });
         return;
@@ -605,7 +634,14 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
           images: chunk,
           frontHint: typeof frontHint === 'string' ? frontHint : '',
           auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
-          sourceLabel: `lote de pantallazos (${chunk.length} capturas)`,
+          extraTextContext:
+            offset === 0 && typeof extraTextContext === 'string'
+              ? extraTextContext
+              : undefined,
+          sourceLabel:
+            typeof sourceLabel === 'string' && sourceLabel.trim()
+              ? sourceLabel.trim()
+              : `lote de pantallazos (${chunk.length} capturas)`,
           startIndex: Number(startIndex) + allCases.length,
         });
         if (result.resumenMuestra) summaries.push(result.resumenMuestra);
@@ -624,6 +660,33 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         'Error al analizar el lote de pantallazos.'
       );
       console.error('Error /api/audit/evaluate-images-batch:', error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 1c-bis. Evaluar texto extraído de documento Word (.docx) en el navegador (payload ligero sin límite de tamaño)
+  app.post('/api/audit/evaluate-word-text', async (req, res) => {
+    try {
+      const { text, fileName, frontHint, auditorNotes } = req.body ?? {};
+      if (!text || typeof text !== 'string' || text.trim().length < 25) {
+        res.status(400).json({
+          error: 'El documento Word no contiene texto suficiente ni imágenes auditables.',
+        });
+        return;
+      }
+      const result = await evaluateWordTextCases({
+        text: text.trim(),
+        fileName: typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'muestra.docx',
+        frontHint: typeof frontHint === 'string' ? frontHint : '',
+        auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
+      });
+      res.json({ ...result, extractedImagesCount: 0 });
+    } catch (error) {
+      const formatted = formatGeminiError(
+        error,
+        'Error al analizar el contenido del documento Word.'
+      );
+      console.error('Error /api/audit/evaluate-word-text:', error);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
@@ -828,7 +891,9 @@ ${reportText.slice(0, 30000)}`;
         const dsJson = (await dsRes.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
         };
-        parsed = JSON.parse((dsJson.choices?.[0]?.message?.content ?? '{}').trim());
+        parsed = safeParseAiJson<Record<string, unknown>>(
+          dsJson.choices?.[0]?.message?.content
+        );
       } else {
         const ai = getGeminiClient();
         const response = await generateWithModelFallback((model) =>
@@ -884,7 +949,7 @@ ${reportText.slice(0, 30000)}`;
             },
           })
         );
-        parsed = JSON.parse((response.text ?? '{}').trim());
+        parsed = safeParseAiJson<Record<string, unknown>>(response.text);
       }
       const rawTickets = Array.isArray(parsed.tickets) ? parsed.tickets : [];
       const rawPlans = Array.isArray(parsed.actionPlans) ? parsed.actionPlans : [];
@@ -1006,6 +1071,31 @@ ${reportText.slice(0, 30000)}`;
       res.status(500).json({ error: msg });
     }
   });
+
+  // Ensure any unmatched /api/* path or Express body-parser error returns JSON (never HTML)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Ruta API no encontrada.' });
+  });
+
+  app.use(
+    (
+      err: { status?: number; statusCode?: number; type?: string; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path.startsWith('/api')) {
+        const status = err?.status || err?.statusCode || (err?.type === 'entity.too.large' ? 413 : 500);
+        const message =
+          status === 413
+            ? 'La solicitud supera el límite de tamaño permitido por el servidor. Divide la muestra en lotes más pequeños.'
+            : err?.message || 'Error interno en la API del servidor.';
+        res.status(status).json({ error: message });
+        return;
+      }
+      next(err);
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

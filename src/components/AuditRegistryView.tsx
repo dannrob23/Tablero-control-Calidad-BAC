@@ -55,6 +55,10 @@ import {
   sanitizeFrontNomenclature,
   triggerBlobDownload,
 } from '../utils/reportGenerators';
+import {
+  extractDocxInBrowser,
+  safeParseJsonResponse,
+} from '../utils/clientDocxParser';
 
 interface AuditRegistryViewProps {
   tickets: AuditTicket[];
@@ -132,8 +136,8 @@ async function optimizeScreenshotForBatch(
 ): Promise<{ dataUrl: string; mimeType: string; sizeKb: number }> {
   const rawDataUrl = await readFileAsDataUrl(file);
   const rawSizeKb = Math.max(1, Math.round(file.size / 1024));
-  // Only downscale huge screenshots (>1.6MB) so 15-30+ photos stay fast without losing timestamp legibility
-  if (file.size <= 1.6 * 1024 * 1024) {
+  // Only downscale huge screenshots (>1.1MB) so 15-30+ photos stay fast & under Cloud Run limits without losing timestamp legibility
+  if (file.size <= 1.1 * 1024 * 1024) {
     return {
       dataUrl: rawDataUrl,
       mimeType: file.type || 'image/png',
@@ -143,7 +147,7 @@ async function optimizeScreenshotForBatch(
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 2000;
+      const maxDim = 1900;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       if (scale >= 1) {
         resolve({
@@ -166,7 +170,7 @@ async function optimizeScreenshotForBatch(
         return;
       }
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const outUrl = canvas.toDataURL('image/jpeg', 0.9);
+      const outUrl = canvas.toDataURL('image/jpeg', 0.88);
       resolve({
         dataUrl: outUrl,
         mimeType: 'image/jpeg',
@@ -201,6 +205,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
   // --- Screenshot batch (unlimited) / Word (.docx/.doc) / PDF multi-case AI evaluation & review queue state ---
   const [uploadKind, setUploadKind] = useState<'images' | 'pdf' | 'word' | null>(null);
   const [queuedImages, setQueuedImages] = useState<QueuedImageItem[]>([]);
+  const [wordTextContext, setWordTextContext] = useState<string>('');
   const [uploadedDataUrl, setUploadedDataUrl] = useState<string | null>(null);
   const [uploadedFileName, setUploadedFileName] = useState<string>('muestra.docx');
   const [uploadedSizeKb, setUploadedSizeKb] = useState<number>(0);
@@ -403,15 +408,79 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       first.type === 'application/msword';
 
     if (fileList.length === 1 && (isPdf || isWord)) {
-      if (first.size > 40 * 1024 * 1024) {
+      if (isPdf) {
+        if (first.size > 20 * 1024 * 1024) {
+          setShotError(
+            'El PDF supera 20 MB (el límite del proxy en la nube es 32 MB en base64). Sube el .docx original o las capturas en lote.'
+          );
+          return;
+        }
+        const dataUrl = await readFileAsDataUrl(first);
+        setQueuedImages([]);
+        setWordTextContext('');
+        setUploadKind('pdf');
+        setUploadedDataUrl(dataUrl);
+        setUploadedFileName(first.name);
+        setUploadedSizeKb(Math.max(1, Math.round(first.size / 1024)));
+        return;
+      }
+
+      // Word (.docx): extract images & text locally in browser so 15-30+ screenshots send in tiny chunks (never 413 or timeout)
+      if (lowerFirst.endsWith('.docx')) {
+        try {
+          const parsedDocx = await extractDocxInBrowser(first);
+          if (parsedDocx.images.length > 0) {
+            const imgs: QueuedImageItem[] = parsedDocx.images.map((im, idx) => ({
+              id: `docx-${Date.now()}-${idx}`,
+              dataUrl: im.dataUrl,
+              mimeType: im.mimeType,
+              fileName: `${first.name} · ${im.name}`,
+              sizeKb: im.sizeKb,
+            }));
+            setUploadedDataUrl(null);
+            setWordTextContext(parsedDocx.text);
+            setQueuedImages(imgs);
+            setUploadKind('images');
+            setUploadedFileName(first.name);
+            setUploadedSizeKb(imgs.reduce((acc, item) => acc + item.sizeKb, 0));
+            return;
+          }
+          if (parsedDocx.text.trim().length >= 25) {
+            setQueuedImages([]);
+            setWordTextContext(parsedDocx.text.trim());
+            setUploadKind('word');
+            setUploadedDataUrl('TEXT_ONLY_DOCX');
+            setUploadedFileName(first.name);
+            setUploadedSizeKb(Math.max(1, Math.round(first.size / 1024)));
+            return;
+          }
+          setShotError(
+            parsedDocx.skippedNonRaster.length > 0
+              ? `El archivo Word solo contiene objetos vectoriales (${parsedDocx.skippedNonRaster.join(', ')}) sin imágenes PNG/JPG ni texto legible. Pega capturas como imagen o sube las fotos directamente.`
+              : 'El archivo .docx no contiene imágenes ni texto auditable.'
+          );
+          return;
+        } catch (err) {
+          setShotError(
+            err instanceof Error
+              ? `No se pudo leer el archivo .docx: ${err.message}`
+              : 'No se pudo leer el archivo .docx.'
+          );
+          return;
+        }
+      }
+
+      // Legacy binary .doc
+      if (first.size > 20 * 1024 * 1024) {
         setShotError(
-          'El archivo supera 40 MB. Divide el documento o sube las fotos directamente en lote.'
+          'El archivo .doc supera 20 MB. Guárdalo en Word como .docx o sube las capturas en lote.'
         );
         return;
       }
       const dataUrl = await readFileAsDataUrl(first);
       setQueuedImages([]);
-      setUploadKind(isPdf ? 'pdf' : 'word');
+      setWordTextContext('');
+      setUploadKind('word');
       setUploadedDataUrl(dataUrl);
       setUploadedFileName(first.name);
       setUploadedSizeKb(Math.max(1, Math.round(first.size / 1024)));
@@ -444,6 +513,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
     );
 
     setUploadedDataUrl(null);
+    setWordTextContext('');
     setUploadKind('images');
     setQueuedImages((prev) => {
       const next = appendImages ? [...prev, ...optimized] : optimized;
@@ -626,7 +696,17 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             auditorNotes,
           }),
         });
-        const data = await resp.json();
+        const data = await safeParseJsonResponse<{
+          error?: string;
+          resumenMuestra?: string;
+          cases?: Array<{
+            caseNumber?: number;
+            paginaReferencia?: string;
+            resumenEvaluacion?: string;
+            plantillaGenerada?: string;
+            ticket: AuditTicket;
+          }>;
+        }>(resp);
         if (!resp.ok) {
           throw new Error(data.error || 'No se pudo auditar el archivo PDF.');
         }
@@ -646,18 +726,41 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           'PDF'
         );
       } else if (uploadKind === 'word') {
-        setEvalProgressMsg('Extrayendo imágenes originales y texto de Word sin distorsión...');
-        const resp = await fetch('/api/audit/evaluate-word', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileBase64: uploadedDataUrl,
-            fileName: uploadedFileName,
-            frontHint,
-            auditorNotes,
-          }),
-        });
-        const data = await resp.json();
+        setEvalProgressMsg('Analizando documento Word sin distorsión...');
+        const isClientTextOnly = uploadedDataUrl === 'TEXT_ONLY_DOCX';
+        const resp = await fetch(
+          isClientTextOnly ? '/api/audit/evaluate-word-text' : '/api/audit/evaluate-word',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              isClientTextOnly
+                ? {
+                    text: wordTextContext,
+                    fileName: uploadedFileName,
+                    frontHint,
+                    auditorNotes,
+                  }
+                : {
+                    fileBase64: uploadedDataUrl,
+                    fileName: uploadedFileName,
+                    frontHint,
+                    auditorNotes,
+                  }
+            ),
+          }
+        );
+        const data = await safeParseJsonResponse<{
+          error?: string;
+          resumenMuestra?: string;
+          cases?: Array<{
+            caseNumber?: number;
+            paginaReferencia?: string;
+            resumenEvaluacion?: string;
+            plantillaGenerada?: string;
+            ticket: AuditTicket;
+          }>;
+        }>(resp);
         if (!resp.ok) {
           throw new Error(data.error || 'No se pudo auditar el documento Word.');
         }
@@ -676,7 +779,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             `Documento Word evaluado (${drafts.length} casos detectados).`,
           'Word'
         );
-      } else if (queuedImages.length === 1) {
+      } else if (queuedImages.length === 1 && !wordTextContext) {
         setEvalProgressMsg('Analizando pantallazo...');
         const onlyImg = queuedImages[0];
         const resp = await fetch('/api/audit/evaluate-screenshot', {
@@ -689,19 +792,24 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             auditorNotes,
           }),
         });
-        const data = await resp.json();
+        const data = await safeParseJsonResponse<{
+          error?: string;
+          resumenEvaluacion?: string;
+          plantillaGenerada?: string;
+          ticket: AuditTicket;
+        }>(resp);
         if (!resp.ok) {
           throw new Error(data.error || 'No se pudo evaluar el pantallazo.');
         }
 
         const draft = ticketToReviewDraft(
           {
-            ...(data.ticket as AuditTicket),
+            ...data.ticket,
             Hallazgo_Detalle: sanitizeFrontNomenclature(
-              (data.ticket as AuditTicket).Hallazgo_Detalle || ''
+              data.ticket.Hallazgo_Detalle || ''
             ),
             Accion_Recomendada: sanitizeFrontNomenclature(
-              (data.ticket as AuditTicket).Accion_Recomendada || ''
+              data.ticket.Accion_Recomendada || ''
             ),
           },
           {
@@ -722,8 +830,8 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           'Pantallazo'
         );
       } else {
-        // Batch mode (2, 15, 20, 30+ images): process cleanly in chunks of 4 photos
-        const chunkSize = 4;
+        // Batch mode (2, 15, 20, 30+ images or Word .docx images): process cleanly in chunks of 3 photos
+        const chunkSize = 3;
         const totalImages = queuedImages.length;
         const totalChunks = Math.ceil(totalImages / chunkSize);
         const collectedCases: Array<{
@@ -739,7 +847,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           const start = chunkIdx * chunkSize;
           const end = Math.min(start + chunkSize, totalImages);
           setEvalProgressMsg(
-            `Analizando bloque ${chunkIdx + 1} de ${totalChunks} (fotos ${start + 1}–${end} de ${totalImages})...`
+            `Analizando bloque ${chunkIdx + 1} de ${totalChunks} (capturas ${start + 1}–${end} de ${totalImages})...`
           );
           const slice = queuedImages.slice(start, end);
           const resp = await fetch('/api/audit/evaluate-images-batch', {
@@ -754,9 +862,25 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
               frontHint,
               auditorNotes,
               startIndex: collectedCases.length,
+              ...(chunkIdx === 0 && wordTextContext
+                ? {
+                    extraTextContext: wordTextContext,
+                    sourceLabel: `documento Word "${uploadedFileName}" (imágenes originales sin compresión PDF)`,
+                  }
+                : {}),
             }),
           });
-          const data = await resp.json();
+          const data = await safeParseJsonResponse<{
+            error?: string;
+            resumenMuestra?: string;
+            cases?: Array<{
+              caseNumber?: number;
+              paginaReferencia?: string;
+              resumenEvaluacion?: string;
+              plantillaGenerada?: string;
+              ticket: AuditTicket;
+            }>;
+          }>(resp);
           if (!resp.ok) {
             throw new Error(
               data.error ||
@@ -781,8 +905,8 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
         await finalizeSampleEvaluation(
           drafts,
           chunkSummaries[0] ||
-            `Lote de ${totalImages} fotos auditado (${drafts.length} casos detectados).`,
-          `Lote de ${totalImages} fotos`
+            `${wordTextContext ? `Word "${uploadedFileName}"` : `Lote de ${totalImages} fotos`} auditado (${drafts.length} casos detectados).`,
+          wordTextContext ? 'Word' : `Lote de ${totalImages} fotos`
         );
       }
     } catch (err) {
@@ -1020,7 +1144,12 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           fileName: reportFileName,
         }),
       });
-      const data = await resp.json();
+      const data = await safeParseJsonResponse<{
+        error?: string;
+        executiveSummary?: string;
+        tickets?: AuditTicket[];
+        actionPlans?: ActionPlan[];
+      }>(resp);
       if (!resp.ok) {
         throw new Error(data.error || 'Error al analizar el informe.');
       }
