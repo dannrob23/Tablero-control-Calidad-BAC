@@ -10,7 +10,8 @@ import {
   collection,
   doc,
   getDocFromServer,
-  getFirestore,
+  getDocs,
+  initializeFirestore,
   limit,
   onSnapshot,
   query,
@@ -36,7 +37,10 @@ import type {
 
 const app = initializeApp(firebaseConfig);
 const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
-export const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+const firestoreSettings = { experimentalAutoDetectLongPolling: true };
+export const db = databaseId
+  ? initializeFirestore(app, firestoreSettings, databaseId)
+  : initializeFirestore(app, firestoreSettings);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
@@ -273,7 +277,27 @@ function coerceActionStatus(val: unknown): ActionStatus {
   return 'Pendiente';
 }
 
-function toTicketDocPayload(ticket: AuditTicket, uid: string) {
+function clampOptionalMinutes(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.min(1440, value));
+}
+
+function clampQualityScore(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(100, num));
+}
+
+function coerceReportFormat(
+  value: unknown
+): 'csv_excel' | 'ai_report' | 'ai_screenshot' {
+  if (value === 'csv_excel' || value === 'ai_report' || value === 'ai_screenshot') {
+    return value;
+  }
+  return 'ai_report';
+}
+
+function toTicketMutableFields(ticket: AuditTicket, docId: string) {
   const fecha = ensureDateStr(ticket.Fecha_Auditoria);
   const ticketIdClean = (ticket.Ticket_ID || '').trim().slice(0, 40);
   const sitioClean = (ticket.Sitio_Regional || '').trim().slice(0, 100);
@@ -284,7 +308,7 @@ function toTicketDocPayload(ticket: AuditTicket, uid: string) {
     frente === 'Soporte en Sitio' ? canonicalizePersonName(ticket.Tecnico_Sitio || '') : 'N/A';
 
   return {
-    ID_Registro: sanitizeDocId(ticket.ID_Registro),
+    ID_Registro: docId,
     Fecha_Auditoria: fecha,
     Semana_Periodo: ensureWeekStr(ticket.Semana_Periodo, fecha),
     Ticket_ID: ticketIdClean.length >= 2 ? ticketIdClean : 'INC-000',
@@ -293,51 +317,80 @@ function toTicketDocPayload(ticket: AuditTicket, uid: string) {
     Analista_MDA: analistaClean.slice(0, 100),
     Hora_Recepcion: (ticket.Hora_Recepcion || '').slice(0, 8),
     Hora_Escalamiento_MDA: (ticket.Hora_Escalamiento_MDA || '').slice(0, 8),
-    Minutos_Escalamiento:
-      typeof ticket.Minutos_Escalamiento === 'number' && !Number.isNaN(ticket.Minutos_Escalamiento)
-        ? Math.max(0, Math.min(1440, ticket.Minutos_Escalamiento))
-        : null,
+    Minutos_Escalamiento: clampOptionalMinutes(ticket.Minutos_Escalamiento),
     Cumple_MDA_15m:
       typeof ticket.Cumple_MDA_15m === 'boolean' ? ticket.Cumple_MDA_15m : null,
     Tecnico_Sitio: tecnicoClean.slice(0, 100),
     Hora_Primera_Nota_Sitio: (ticket.Hora_Primera_Nota_Sitio || '').slice(0, 8),
-    Minutos_Respuesta_Sitio:
-      typeof ticket.Minutos_Respuesta_Sitio === 'number' && !Number.isNaN(ticket.Minutos_Respuesta_Sitio)
-        ? Math.max(0, Math.min(1440, ticket.Minutos_Respuesta_Sitio))
-        : null,
+    Minutos_Respuesta_Sitio: clampOptionalMinutes(ticket.Minutos_Respuesta_Sitio),
     Cumple_Sitio_1h:
       typeof ticket.Cumple_Sitio_1h === 'boolean' ? ticket.Cumple_Sitio_1h : null,
     Uso_Plantilla: coerceTemplateCompliance(ticket.Uso_Plantilla),
     Ortografia_Coherencia: coerceSpellingQuality(ticket.Ortografia_Coherencia),
     Evidencia_Adjunta: coerceEvidenceStatus(ticket.Evidencia_Adjunta),
     Estado_Ticket: coerceTicketStatus(ticket.Estado_Ticket),
-    Puntaje_Calidad: Math.max(0, Math.min(100, Number(ticket.Puntaje_Calidad) || 0)),
+    Puntaje_Calidad: clampQualityScore(ticket.Puntaje_Calidad),
     Hallazgo_Detalle: (ticket.Hallazgo_Detalle || '').slice(0, 1500),
     Accion_Recomendada: (ticket.Accion_Recomendada || '').slice(0, 1500),
     sourceType: coerceSourceType(ticket.sourceType),
     generatedTemplate: (ticket.generatedTemplate || '').slice(0, 4000),
+  };
+}
+
+function toTicketCreatePayload(ticket: AuditTicket, docId: string, uid: string) {
+  return {
+    ...toTicketMutableFields(ticket, docId),
     ownerId: uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 }
 
-function toActionPlanPayload(plan: ActionPlan, uid: string) {
+function toActionPlanMutableFields(plan: ActionPlan, docId: string) {
   const fechaCreacion = ensureDateStr(plan.Fecha_Creacion);
+  const hallazgo = (plan.Hallazgo_Asociado || '').trim().slice(0, 1000);
+  const accion = (plan.Accion_Correctiva || '').trim().slice(0, 1000);
+  const responsable = canonicalizePersonName(plan.Responsable || '').trim().slice(0, 120);
   return {
-    ID_Accion: sanitizeDocId(plan.ID_Accion),
+    ID_Accion: docId,
     Fecha_Creacion: fechaCreacion,
     Semana_Periodo: ensureWeekStr(plan.Semana_Periodo, fechaCreacion),
     Frente: plan.Frente === 'Soporte en Sitio' ? 'Soporte en Sitio' : 'Mesa de Ayuda',
-    Hallazgo_Asociado: (plan.Hallazgo_Asociado || 'Hallazgo operativo').slice(0, 1000),
-    Accion_Correctiva: (plan.Accion_Correctiva || 'Acción correctiva').slice(0, 1000),
-    Responsable: (canonicalizePersonName(plan.Responsable || 'Coordinador TI') || 'Coordinador TI').slice(0, 120),
+    Hallazgo_Asociado: hallazgo || 'Hallazgo operativo',
+    Accion_Correctiva: accion || 'Acción correctiva',
+    Responsable: responsable || 'Coordinador TI',
     Fecha_Compromiso: ensureDateStr(plan.Fecha_Compromiso),
     Estado_Accion: coerceActionStatus(plan.Estado_Accion),
+  };
+}
+
+function toActionPlanCreatePayload(plan: ActionPlan, docId: string, uid: string) {
+  return {
+    ...toActionPlanMutableFields(plan, docId),
     ownerId: uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+}
+
+async function fetchExistingStatuses(
+  collectionPath: string,
+  uid: string,
+  statusField: string,
+  maxDocs: number
+): Promise<Map<string, string>> {
+  const isAdmin = isAdminEmail(auth.currentUser?.email);
+  const colRef = collection(db, collectionPath);
+  const q = isAdmin
+    ? query(colRef, limit(maxDocs))
+    : query(colRef, where('ownerId', '==', uid), limit(maxDocs));
+  const snap = await getDocs(q);
+  const map = new Map<string, string>();
+  snap.docs.forEach((d) => {
+    const val = d.data()?.[statusField];
+    map.set(d.id, typeof val === 'string' ? val : '');
+  });
+  return map;
 }
 
 export function subscribeUserTickets(
@@ -493,15 +546,46 @@ export async function saveTicketsToFirestore(
 ): Promise<void> {
   const path = 'audit_tickets';
   try {
-    for (let i = 0; i < tickets.length; i += 400) {
-      const slice = tickets.slice(i, i + 400);
+    const deduped = new Map<string, AuditTicket>();
+    for (const t of tickets) {
+      const docId = sanitizeDocId(t.ID_Registro);
+      deduped.set(docId, { ...t, ID_Registro: docId });
+    }
+    const entries = Array.from(deduped.entries());
+    if (entries.length === 0) return;
+
+    const existing = await fetchExistingStatuses(path, uid, 'Estado_Ticket', 500);
+    const isAdmin = isAdminEmail(auth.currentUser?.email);
+
+    for (let i = 0; i < entries.length; i += 400) {
+      const slice = entries.slice(i, i + 400);
       const batch = writeBatch(db);
-      for (const t of slice) {
-        const docId = sanitizeDocId(t.ID_Registro);
+      let ops = 0;
+      for (const [docId, t] of slice) {
         const ref = doc(db, path, docId);
-        batch.set(ref, toTicketDocPayload({ ...t, ID_Registro: docId }, uid));
+        if (existing.has(docId)) {
+          const mutable = toTicketMutableFields(t, docId);
+          if (isAdmin) {
+            batch.update(ref, {
+              ...mutable,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+          } else if (existing.get(docId) !== 'Cerrado') {
+            batch.update(ref, {
+              Estado_Ticket: mutable.Estado_Ticket,
+              Hallazgo_Detalle: mutable.Hallazgo_Detalle,
+              Accion_Recomendada: mutable.Accion_Recomendada,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+          }
+        } else {
+          batch.set(ref, toTicketCreatePayload(t, docId, uid));
+          ops++;
+        }
       }
-      await batch.commit();
+      if (ops > 0) await batch.commit();
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -514,15 +598,44 @@ export async function saveActionPlansToFirestore(
 ): Promise<void> {
   const path = 'action_plans';
   try {
-    for (let i = 0; i < plans.length; i += 400) {
-      const slice = plans.slice(i, i + 400);
+    const deduped = new Map<string, ActionPlan>();
+    for (const p of plans) {
+      const docId = sanitizeDocId(p.ID_Accion);
+      deduped.set(docId, { ...p, ID_Accion: docId });
+    }
+    const entries = Array.from(deduped.entries());
+    if (entries.length === 0) return;
+
+    const existing = await fetchExistingStatuses(path, uid, 'Estado_Accion', 500);
+    const isAdmin = isAdminEmail(auth.currentUser?.email);
+
+    for (let i = 0; i < entries.length; i += 400) {
+      const slice = entries.slice(i, i + 400);
       const batch = writeBatch(db);
-      for (const p of slice) {
-        const docId = sanitizeDocId(p.ID_Accion);
+      let ops = 0;
+      for (const [docId, p] of slice) {
         const ref = doc(db, path, docId);
-        batch.set(ref, toActionPlanPayload({ ...p, ID_Accion: docId }, uid));
+        if (existing.has(docId)) {
+          const mutable = toActionPlanMutableFields(p, docId);
+          if (isAdmin) {
+            batch.update(ref, {
+              ...mutable,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+          } else if (existing.get(docId) !== 'Cerrada') {
+            batch.update(ref, {
+              Estado_Accion: mutable.Estado_Accion,
+              updatedAt: serverTimestamp(),
+            });
+            ops++;
+          }
+        } else {
+          batch.set(ref, toActionPlanCreatePayload(p, docId, uid));
+          ops++;
+        }
       }
-      await batch.commit();
+      if (ops > 0) await batch.commit();
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -536,14 +649,23 @@ export async function saveIngestedReportToFirestore(
   const path = 'ingested_reports';
   try {
     const docId = sanitizeDocId(report.ID_Informe);
+    const existing = await fetchExistingStatuses(path, uid, 'ID_Informe', 100);
+    if (existing.has(docId)) return;
+
+    const ticketsCountNum = Number(report.ticketsCount);
+    const plansCountNum = Number(report.plansCount);
     const batch = writeBatch(db);
     batch.set(doc(db, path, docId), {
       ID_Informe: docId,
-      fileName: (report.fileName || 'Informe').slice(0, 180),
-      sourceFormat: report.sourceFormat,
+      fileName: (report.fileName || '').trim().slice(0, 180) || 'Informe',
+      sourceFormat: coerceReportFormat(report.sourceFormat),
       executiveSummary: (report.executiveSummary || '').slice(0, 3000),
-      ticketsCount: Math.max(0, Math.min(500, report.ticketsCount)),
-      plansCount: Math.max(0, Math.min(500, report.plansCount)),
+      ticketsCount: Number.isFinite(ticketsCountNum)
+        ? Math.max(0, Math.min(500, ticketsCountNum))
+        : 0,
+      plansCount: Number.isFinite(plansCountNum)
+        ? Math.max(0, Math.min(500, plansCountNum))
+        : 0,
       ownerId: uid,
       createdAt: serverTimestamp(),
     });
