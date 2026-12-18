@@ -17,8 +17,8 @@ import {
 import { TEAM_DIRECTORY } from './src/data/teamDirectory.ts';
 
 const OFFICIAL_ROSTER_GUIDE = [
-  'Nómina oficial del equipo técnico (usa esta clasificación exacta de frente):',
-  ...TEAM_DIRECTORY.map((m) => `- ${m.name} -> ${m.front} (${m.role})`),
+  'Nómina oficial del equipo técnico (usa esta clasificación exacta de frente y grupo):',
+  ...TEAM_DIRECTORY.map((m) => `- ${m.name} -> ${m.front} | Grupo: ${m.group} (${m.role})`),
 ].join('\n');
 
 const DUAL_FRONT_EXTRACTION_RULE = `

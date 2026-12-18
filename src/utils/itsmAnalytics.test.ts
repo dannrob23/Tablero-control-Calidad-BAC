@@ -456,3 +456,47 @@ test('parseCsvBatch preserves both Mesa de Ayuda and Soporte en Sitio when a row
     'Heidy Yuliana Castro Lara',
   ]);
 });
+
+import {
+  BOGOTA_DG_STAFF,
+  COMPONENTE_2_STAFF,
+  MESA_DE_AYUDA_STAFF,
+  REGIONALES_STAFF,
+} from '../data/teamDirectory';
+import {
+  buildGroupSummaries,
+  buildLeaderboardByGroup,
+  getMissingRosterForGroup,
+} from './itsmAnalytics';
+
+test('team directory groups Bogotá DG (8), Regionales (18), Componente 2 (3), and Mesa de Ayuda (3) and builds per-group rankings', () => {
+  assert.equal(BOGOTA_DG_STAFF.length, 8);
+  assert.equal(REGIONALES_STAFF.length, 18);
+  assert.equal(COMPONENTE_2_STAFF.length, 3);
+  assert.equal(MESA_DE_AYUDA_STAFF.length, 3);
+  assert.ok(
+    REGIONALES_STAFF.some((m) => m.name === 'Wilmar Lisandro García Garzón'),
+    'Wilmar Lisandro García Garzón debe pertenecer a Regionales'
+  );
+  assert.ok(
+    COMPONENTE_2_STAFF.some((m) => m.name === 'Yury Elizabeth Rico Hernandez') &&
+      COMPONENTE_2_STAFF.some((m) => m.name === 'Milthon Alejandro Hernandez Murcia') &&
+      COMPONENTE_2_STAFF.some((m) => m.name === 'Nicolas Guarnizo Cáceres')
+  );
+
+  const summaries = buildGroupSummaries(INITIAL_AUDIT_TICKETS);
+  assert.deepEqual(
+    summaries.map((s) => s.group),
+    ['Mesa de Ayuda', 'Bogotá DG', 'Regionales', 'Componente 2']
+  );
+
+  const comp2Board = buildLeaderboardByGroup(INITIAL_AUDIT_TICKETS, 'Componente 2');
+  assert.ok(comp2Board.every((row) => row.group === 'Componente 2'));
+
+  const regBoard = buildLeaderboardByGroup(INITIAL_AUDIT_TICKETS, 'Regionales');
+  assert.ok(regBoard.some((r) => r.person === 'Wilmar Lisandro García Garzón'));
+
+  const missingComp2 = getMissingRosterForGroup(INITIAL_AUDIT_TICKETS, 'Componente 2');
+  assert.equal(missingComp2.length + comp2Board.length, 3);
+});
+

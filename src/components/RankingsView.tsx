@@ -7,11 +7,13 @@ import {
   MinusCircle,
   RefreshCw,
 } from 'lucide-react';
+import { AUDIT_GROUPS, type AuditGroup } from '../data/teamDirectory';
 import {
-  buildLeaderboard,
-  getMissingRosterForFront,
+  buildGroupSummaries,
+  buildLeaderboardByGroup,
+  getMissingRosterForGroup,
   type AuditTicket,
-  type FrontType,
+  type GroupSummary,
   type LeaderboardEntry,
 } from '../utils/itsmAnalytics';
 
@@ -24,10 +26,29 @@ interface RankingsViewProps {
   onResetFilters?: () => void;
 }
 
-type RankingFilter = 'Todos' | FrontType;
+type RankingFilter = 'Todos' | AuditGroup;
 
 type DisplayLeaderboardRow = LeaderboardEntry & {
   noSample?: boolean;
+};
+
+const GROUP_META: Record<AuditGroup, { subtitle: string; personCol: string }> = {
+  'Mesa de Ayuda': {
+    subtitle: 'Analistas de triaje y escalamiento (ANS ≤ 15 min)',
+    personCol: 'Analista de Mesa de Ayuda',
+  },
+  'Bogotá DG': {
+    subtitle: 'Técnico de soporte Bogotá (ANS < 60 min)',
+    personCol: 'Técnico de soporte Bogotá',
+  },
+  Regionales: {
+    subtitle: 'Técnico de soporte Regional (ANS < 60 min)',
+    personCol: 'Técnico de soporte Regional',
+  },
+  'Componente 2': {
+    subtitle: 'Técnico Operador de Centro de Copiado (ANS < 60 min)',
+    personCol: 'Técnico Operador Centro de Copiado',
+  },
 };
 
 export const RankingsView: React.FC<RankingsViewProps> = ({
@@ -38,14 +59,29 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
   onSeedCloudDemo,
   onResetFilters,
 }) => {
-  const [activeFront, setActiveFront] = useState<RankingFilter>('Todos');
+  const [activeGroup, setActiveGroup] = useState<RankingFilter>('Todos');
   const [includeZeroSampleRoster, setIncludeZeroSampleRoster] = useState(false);
 
-  const mdaLeaderboard = buildLeaderboard(tickets, 'Mesa de Ayuda');
-  const sitioLeaderboard = buildLeaderboard(tickets, 'Soporte en Sitio');
+  const groupSummaries = buildGroupSummaries(tickets);
+  const rankedGroupSummaries = [...groupSummaries].sort((a, b) => {
+    if (a.tickets === 0 && b.tickets === 0) return 0;
+    if (a.tickets === 0) return 1;
+    if (b.tickets === 0) return -1;
+    return b.avgScore - a.avgScore || b.slaPct - a.slaPct;
+  });
 
-  const missingMdaRoster = getMissingRosterForFront(tickets, 'Mesa de Ayuda');
-  const missingSitioRoster = getMissingRosterForFront(tickets, 'Soporte en Sitio');
+  const leaderboardsByGroup = Object.fromEntries(
+    AUDIT_GROUPS.map((group) => [group, buildLeaderboardByGroup(tickets, group)])
+  ) as Record<AuditGroup, LeaderboardEntry[]>;
+
+  const missingByGroup = Object.fromEntries(
+    AUDIT_GROUPS.map((group) => [group, getMissingRosterForGroup(tickets, group)])
+  ) as Record<AuditGroup, string[]>;
+
+  const totalEvaluatedPeople = AUDIT_GROUPS.reduce(
+    (sum, group) => sum + leaderboardsByGroup[group].length,
+    0
+  );
 
   const buildDisplayRows = (
     evaluated: LeaderboardEntry[],
@@ -69,16 +105,19 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
     return [...evaluated, ...zeroRows];
   };
 
-  const renderTierStatus = (row: DisplayLeaderboardRow) => {
-    if (row.noSample) {
+  const renderTierBadge = (
+    tier: GroupSummary['tier'] | LeaderboardEntry['tier'],
+    noSample = false
+  ) => {
+    if (noSample || tier === 'Sin muestra') {
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 whitespace-nowrap">
           <MinusCircle className="w-3.5 h-3.5 shrink-0 text-slate-400" />
-          Sin muestra en periodo
+          Sin muestra
         </span>
       );
     }
-    if (row.tier === 'Destacado') {
+    if (tier === 'Destacado') {
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 whitespace-nowrap">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -86,7 +125,7 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
         </span>
       );
     }
-    if (row.tier === 'Estándar') {
+    if (tier === 'Estándar') {
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 whitespace-nowrap">
           <MinusCircle className="w-3.5 h-3.5 shrink-0 text-[#1d4ed8]" />
@@ -102,15 +141,10 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
     );
   };
 
-  const renderLeaderboardTable = (
-    front: FrontType,
-    evaluated: LeaderboardEntry[],
-    missingRoster: string[]
-  ) => {
-    const title =
-      front === 'Mesa de Ayuda'
-        ? 'Analistas Mesa de Ayuda'
-        : 'Técnicos Soporte en Sitio';
+  const renderLeaderboardTable = (group: AuditGroup) => {
+    const meta = GROUP_META[group];
+    const evaluated = leaderboardsByGroup[group];
+    const missingRoster = missingByGroup[group];
     const list = buildDisplayRows(evaluated, missingRoster);
     const totalSamples = evaluated.reduce((acc, row) => acc + row.tickets, 0);
     const avgScore =
@@ -123,34 +157,44 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
 
     if (list.length === 0) {
       const hasGenericMdaOnly =
-        front === 'Mesa de Ayuda' &&
+        group === 'Mesa de Ayuda' &&
         tickets.some((t) => t.Frente === 'Mesa de Ayuda');
       return (
-        <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+        <section
+          key={group}
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-3"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-display text-sm font-semibold text-[#1e3a8a]">
-              {title} (0)
-            </h3>
-            <span className="text-xs text-slate-500">Sin evaluaciones nominales en esta vista</span>
+            <div>
+              <h3 className="font-display text-sm font-semibold text-[#1e3a8a]">
+                {group} (0)
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">{meta.subtitle}</p>
+            </div>
+            <span className="text-xs text-slate-500">
+              Sin evaluaciones nominales en esta vista
+            </span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed">
-            {front === 'Mesa de Ayuda' && missingOfficialCount > 0
+            {group === 'Mesa de Ayuda' && missingOfficialCount > 0
               ? `No aparecen analistas de Mesa de Ayuda porque tu base en la nube aún no tiene cargados los ${missingOfficialCount} casos consolidados de los informes oficiales.`
               : hasActiveFilters
-                ? `Los filtros laterales activos (Regional, Frente, Analista/Técnico o Fechas) excluyen actualmente los casos de ${front}.`
+                ? `Los filtros laterales activos excluyen actualmente los casos del grupo ${group}.`
                 : hasGenericMdaOnly
                   ? 'Los registros actuales de Mesa de Ayuda tienen responsable genérico ("MDA Colsof") sin nombre individual de analista.'
-                  : `Los casos guardados en esta vista corresponden únicamente a ${front === 'Mesa de Ayuda' ? 'Soporte en Sitio' : 'Mesa de Ayuda'}.`}
+                  : `Aún no hay tickets auditados para el grupo ${group} en este periodo.`}
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            {front === 'Mesa de Ayuda' && missingOfficialCount > 0 && onSeedCloudDemo && (
+            {group === 'Mesa de Ayuda' && missingOfficialCount > 0 && onSeedCloudDemo && (
               <button
                 type="button"
                 disabled={seedingCloud}
                 onClick={onSeedCloudDemo}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1d4ed8] text-white text-xs font-medium hover:bg-[#1e3a8a] disabled:opacity-50"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${seedingCloud ? 'animate-spin' : ''}`} />
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${seedingCloud ? 'animate-spin' : ''}`}
+                />
                 {seedingCloud
                   ? 'Sincronizando...'
                   : `Cargar ${missingOfficialCount} Casos Oficiales`}
@@ -181,11 +225,17 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
     }
 
     return (
-      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <section
+        key={group}
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+      >
         <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-display text-sm font-semibold text-[#1e3a8a]">
-            {title} ({evaluated.length})
-          </h3>
+          <div>
+            <h3 className="font-display text-sm font-semibold text-[#1e3a8a]">
+              {group} ({evaluated.length})
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">{meta.subtitle}</p>
+          </div>
           <span className="text-xs text-slate-500 tabular-nums">
             {totalSamples} evaluaciones · Score promedio ponderado: {avgScore}/100
           </span>
@@ -195,11 +245,7 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
                 <th className="py-3 px-4 w-14">Pos.</th>
-                <th className="py-3 px-4">
-                  {front === 'Mesa de Ayuda'
-                    ? 'Analista de Mesa de Ayuda'
-                    : 'Técnico de Soporte en Sitio'}
-                </th>
+                <th className="py-3 px-4">{meta.personCol}</th>
                 <th className="py-3 px-4 text-right">Muestra</th>
                 <th className="py-3 px-4 text-right">Tiempo Prom.</th>
                 <th className="py-3 px-4 text-right">ANS %</th>
@@ -213,7 +259,7 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
             <tbody className="divide-y divide-slate-100 text-sm">
               {list.map((row, idx) => (
                 <tr
-                  key={`${front}-${row.person}`}
+                  key={`${group}-${row.person}`}
                   className={
                     row.noSample
                       ? 'bg-slate-50/50 text-slate-500'
@@ -256,7 +302,9 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
                   <td className="py-3 px-4 text-right font-mono text-sm font-bold text-[#1e3a8a] tabular-nums">
                     {row.noSample ? '--' : row.weightedScore.toFixed(1)}
                   </td>
-                  <td className="py-3 px-4">{renderTierStatus(row)}</td>
+                  <td className="py-3 px-4">
+                    {renderTierBadge(row.tier, row.noSample)}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -283,81 +331,159 @@ export const RankingsView: React.FC<RankingsViewProps> = ({
     );
   };
 
+  const groupsToRender =
+    activeGroup === 'Todos' ? AUDIT_GROUPS : [activeGroup];
+
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div>
-          <h2 className="font-display text-base font-semibold text-slate-900">
-            Tablas de Clasificación y Score Ponderado de Calidad
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Ponderación: Cumplimiento ANS (40 pts) · Plantilla (25 pts) · Redacción (20 pts) · Evidencia (15 pts)
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={includeZeroSampleRoster}
-              onChange={(e) => setIncludeZeroSampleRoster(e.target.checked)}
-              className="rounded border-slate-300 text-[#1d4ed8] focus:ring-[#1d4ed8]"
-            />
-            <span>Incluir nómina sin muestra (0 eval.)</span>
-          </label>
-
-          <div
-            role="tablist"
-            aria-label="Frente operativo para ranking"
-            className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeFront === 'Todos'}
-              onClick={() => setActiveFront('Todos')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                activeFront === 'Todos'
-                  ? 'bg-white text-[#1e3a8a] shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Todos · {mdaLeaderboard.length + sitioLeaderboard.length}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeFront === 'Mesa de Ayuda'}
-              onClick={() => setActiveFront('Mesa de Ayuda')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                activeFront === 'Mesa de Ayuda'
-                  ? 'bg-white text-[#1e3a8a] shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Mesa de Ayuda · {mdaLeaderboard.length}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeFront === 'Soporte en Sitio'}
-              onClick={() => setActiveFront('Soporte en Sitio')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                activeFront === 'Soporte en Sitio'
-                  ? 'bg-white text-[#1e3a8a] shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Soporte en Sitio · {sitioLeaderboard.length}
-            </button>
+      {/* Comparative Ranking by Group */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/60 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Ranking y Desempeño por Grupo
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Comparativo entre Bogotá DG, Regionales, Componente 2 y Mesa de Ayuda (haz clic en un grupo para filtrar su tabla)
+            </p>
           </div>
+          <span className="text-xs text-slate-500 tabular-nums">
+            Ponderación: ANS 40 · Plantilla 25 · Redacción 20 · Evidencia 15
+          </span>
         </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+                <th className="py-2.5 px-4 w-14">Pos.</th>
+                <th className="py-2.5 px-4">Grupo</th>
+                <th className="py-2.5 px-4 text-right">Cobertura Nómina</th>
+                <th className="py-2.5 px-4 text-right">Evaluaciones</th>
+                <th className="py-2.5 px-4 text-right">Tiempo Prom.</th>
+                <th className="py-2.5 px-4 text-right">ANS %</th>
+                <th className="py-2.5 px-4 text-right">Plantilla %</th>
+                <th className="py-2.5 px-4 text-right">Redacción %</th>
+                <th className="py-2.5 px-4 text-right">Evidencia %</th>
+                <th className="py-2.5 px-4 text-right">Score Grupo</th>
+                <th className="py-2.5 px-4">Estado</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-sm">
+              {rankedGroupSummaries.map((item, idx) => {
+                const isSelected = activeGroup === item.group;
+                return (
+                  <tr
+                    key={item.group}
+                    onClick={() =>
+                      setActiveGroup(isSelected ? 'Todos' : item.group)
+                    }
+                    className={`cursor-pointer transition-colors ${
+                      isSelected ? 'bg-blue-50/80' : 'hover:bg-slate-50/80'
+                    }`}
+                  >
+                    <td className="py-3 px-4 font-mono text-xs text-slate-500 tabular-nums">
+                      {item.tickets === 0 ? (
+                        '--'
+                      ) : idx === 0 ? (
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#1e3a8a]">
+                          <Award className="w-4 h-4 text-[#1d4ed8]" />
+                          01
+                        </span>
+                      ) : (
+                        String(idx + 1).padStart(2, '0')
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="font-semibold text-[#1e3a8a]">
+                        {item.group}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {GROUP_META[item.group].subtitle}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      {item.evaluatedPeople} / {item.rosterSize}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      {item.tickets}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      {item.tickets === 0 ? '--' : `${item.avgMinutes} min`}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-800 tabular-nums">
+                      {item.tickets === 0 ? '--' : `${item.slaPct.toFixed(1)}%`}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      {item.tickets === 0 ? '--' : `${item.templatePct.toFixed(1)}%`}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      {item.tickets === 0 ? '--' : `${item.spellingPct.toFixed(1)}%`}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-xs text-slate-700 tabular-nums">
+                      {item.tickets === 0 ? '--' : `${item.evidencePct.toFixed(1)}%`}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono text-sm font-bold text-[#1e3a8a] tabular-nums">
+                      {item.tickets === 0 ? '--' : item.avgScore.toFixed(1)}
+                    </td>
+                    <td className="py-3 px-4">{renderTierBadge(item.tier)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Filter Bar for Individual Group Leaderboards */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div
+          role="tablist"
+          aria-label="Grupo operativo para ranking"
+          className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeGroup === 'Todos'}
+            onClick={() => setActiveGroup('Todos')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              activeGroup === 'Todos'
+                ? 'bg-white text-[#1e3a8a] shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Todos · {totalEvaluatedPeople}
+          </button>
+          {AUDIT_GROUPS.map((group) => (
+            <button
+              key={group}
+              type="button"
+              role="tab"
+              aria-selected={activeGroup === group}
+              onClick={() => setActiveGroup(group)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                activeGroup === group
+                  ? 'bg-white text-[#1e3a8a] shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {group} · {leaderboardsByGroup[group].length}
+            </button>
+          ))}
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={includeZeroSampleRoster}
+            onChange={(e) => setIncludeZeroSampleRoster(e.target.checked)}
+            className="rounded border-slate-300 text-[#1d4ed8] focus:ring-[#1d4ed8]"
+          />
+          <span>Incluir nómina sin muestra (0 eval.)</span>
+        </label>
       </div>
 
-      {(activeFront === 'Todos' || activeFront === 'Mesa de Ayuda') &&
-        renderLeaderboardTable('Mesa de Ayuda', mdaLeaderboard, missingMdaRoster)}
-      {(activeFront === 'Todos' || activeFront === 'Soporte en Sitio') &&
-        renderLeaderboardTable('Soporte en Sitio', sitioLeaderboard, missingSitioRoster)}
+      {groupsToRender.map((group) => renderLeaderboardTable(group))}
     </div>
   );
 };

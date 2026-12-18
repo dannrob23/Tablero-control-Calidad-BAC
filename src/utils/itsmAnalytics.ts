@@ -1,10 +1,14 @@
 import {
+  AUDIT_GROUPS,
   canonicalizePersonName,
   findTeamMemberByName,
+  getAuditGroupForPersonAndSite,
   getPersonGroupingKey,
+  getRosterByGroup,
   isPlaceholderPersonName,
   MESA_DE_AYUDA_STAFF,
   SOPORTE_EN_SITIO_STAFF,
+  type AuditGroup,
 } from '../data/teamDirectory';
 
 export type FrontType = 'Mesa de Ayuda' | 'Soporte en Sitio';
@@ -560,6 +564,7 @@ export interface FindingCategoryCount {
 
 export interface LeaderboardEntry {
   person: string;
+  group?: AuditGroup;
   tickets: number;
   avgMinutes: number;
   slaPct: number;
@@ -568,6 +573,20 @@ export interface LeaderboardEntry {
   evidencePct: number;
   weightedScore: number;
   tier: 'Destacado' | 'Estándar' | 'Requiere Retroalimentación';
+}
+
+export interface GroupSummary {
+  group: AuditGroup;
+  evaluatedPeople: number;
+  rosterSize: number;
+  tickets: number;
+  avgMinutes: number;
+  slaPct: number;
+  templatePct: number;
+  spellingPct: number;
+  evidencePct: number;
+  avgScore: number;
+  tier: 'Destacado' | 'Estándar' | 'Requiere Retroalimentación' | 'Sin muestra';
 }
 
 export const SLA_MDA_MAX_MINUTES = 15;
@@ -881,6 +900,7 @@ export function buildLeaderboard(
 
       return {
         person,
+        group: getAuditGroupForPersonAndSite(front, person, items[0]?.Sitio_Regional),
         tickets: items.length,
         avgMinutes,
         slaPct,
@@ -892,6 +912,114 @@ export function buildLeaderboard(
       };
     })
     .sort((a, b) => b.weightedScore - a.weightedScore || b.slaPct - a.slaPct);
+}
+
+export function getAuditGroupForTicket(ticket: AuditTicket): AuditGroup {
+  const person =
+    ticket.Frente === 'Mesa de Ayuda' ? ticket.Analista_MDA : ticket.Tecnico_Sitio;
+  return getAuditGroupForPersonAndSite(ticket.Frente, person, ticket.Sitio_Regional);
+}
+
+export function buildLeaderboardByGroup(
+  tickets: AuditTicket[],
+  group: AuditGroup
+): LeaderboardEntry[] {
+  const front: FrontType = group === 'Mesa de Ayuda' ? 'Mesa de Ayuda' : 'Soporte en Sitio';
+  const groupTickets = tickets.filter((t) => getAuditGroupForTicket(t) === group);
+  return buildLeaderboard(groupTickets, front).map((row) => ({ ...row, group }));
+}
+
+export function getMissingRosterForGroup(
+  tickets: AuditTicket[],
+  group: AuditGroup
+): string[] {
+  const front: FrontType = group === 'Mesa de Ayuda' ? 'Mesa de Ayuda' : 'Soporte en Sitio';
+  const roster = getRosterByGroup(group);
+  const presentKeys = new Set<string>();
+  for (const t of tickets) {
+    if (getAuditGroupForTicket(t) !== group) continue;
+    const rawName = front === 'Mesa de Ayuda' ? t.Analista_MDA : t.Tecnico_Sitio;
+    if (isPlaceholderPersonName(rawName)) continue;
+    const key = getPersonGroupingKey(rawName);
+    if (key) presentKeys.add(key);
+  }
+  return roster
+    .map((m) => m.name)
+    .filter((name) => !presentKeys.has(getPersonGroupingKey(name)));
+}
+
+export function buildGroupSummaries(tickets: AuditTicket[]): GroupSummary[] {
+  return AUDIT_GROUPS.map((group) => {
+    const front: FrontType = group === 'Mesa de Ayuda' ? 'Mesa de Ayuda' : 'Soporte en Sitio';
+    const items = tickets.filter((t) => getAuditGroupForTicket(t) === group);
+    const rosterSize = getRosterByGroup(group).length;
+    const evaluatedPeople = buildLeaderboardByGroup(tickets, group).length;
+
+    if (items.length === 0) {
+      return {
+        group,
+        evaluatedPeople: 0,
+        rosterSize,
+        tickets: 0,
+        avgMinutes: 0,
+        slaPct: 0,
+        templatePct: 0,
+        spellingPct: 0,
+        evidencePct: 0,
+        avgScore: 0,
+        tier: 'Sin muestra',
+      };
+    }
+
+    const minutesList = items
+      .map((t) =>
+        front === 'Mesa de Ayuda' ? t.Minutos_Escalamiento : t.Minutos_Respuesta_Sitio
+      )
+      .filter((v): v is number => typeof v === 'number');
+    const avgMinutes =
+      minutesList.length > 0
+        ? round1(minutesList.reduce((a, b) => a + b, 0) / minutesList.length)
+        : 0;
+    const slaPct = round1(
+      (items.filter((t) =>
+        front === 'Mesa de Ayuda' ? t.Cumple_MDA_15m === true : t.Cumple_Sitio_1h === true
+      ).length /
+        items.length) *
+        100
+    );
+    const templatePct = round1(
+      (items.filter((t) => t.Uso_Plantilla === 'Cumple').length / items.length) * 100
+    );
+    const spellingPct = round1(
+      (items.filter((t) => t.Ortografia_Coherencia === 'Cumple').length / items.length) * 100
+    );
+    const evidencePct = round1(
+      (items.filter((t) => t.Evidencia_Adjunta !== 'No').length / items.length) * 100
+    );
+    const avgScore = round1(
+      items.reduce((sum, t) => sum + t.Puntaje_Calidad, 0) / items.length
+    );
+    const tier: GroupSummary['tier'] =
+      avgScore >= 90
+        ? 'Destacado'
+        : avgScore >= 75
+          ? 'Estándar'
+          : 'Requiere Retroalimentación';
+
+    return {
+      group,
+      evaluatedPeople,
+      rosterSize,
+      tickets: items.length,
+      avgMinutes,
+      slaPct,
+      templatePct,
+      spellingPct,
+      evidencePct,
+      avgScore,
+      tier,
+    };
+  });
 }
 
 export function getMissingRosterForFront(

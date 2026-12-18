@@ -9,6 +9,7 @@ import {
 import {
   buildFindingsBreakdown,
   buildFrontComparison,
+  buildGroupSummaries,
   buildWeeklyTrends,
   computeKpiSummary,
   SLA_TARGET_PCT,
@@ -109,6 +110,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
 
   const trends = buildWeeklyTrends(tickets);
   const comparison = buildFrontComparison(tickets);
+  const groupSummaries = buildGroupSummaries(tickets);
   const findings = buildFindingsBreakdown(tickets);
   const maxFinding = Math.max(1, ...findings.map((f) => f.count));
 
@@ -384,6 +386,56 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Group Performance Cards: Bogotá DG, Regionales, Componente 2, Mesa de Ayuda */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Rendimiento por Grupo Operativo
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Desempeño consolidado de Bogotá DG, Regionales, Componente 2 y Mesa de Ayuda
+            </p>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          {groupSummaries.map((grp) => (
+            <div
+              key={grp.group}
+              className="border border-slate-200 rounded-lg p-4 space-y-2.5 bg-slate-50/40"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-sm font-semibold text-[#1e3a8a]">
+                    {grp.group}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    {grp.evaluatedPeople}/{grp.rosterSize} auditados · {grp.tickets} eval.
+                  </div>
+                </div>
+                <span className="font-mono text-base font-bold text-[#1e3a8a] tabular-nums">
+                  {grp.tickets === 0 ? '--' : grp.avgScore.toFixed(1)}
+                </span>
+              </div>
+              <div className="h-2 w-full bg-slate-200/80 rounded-sm overflow-hidden">
+                <div
+                  className="h-full bg-[#1d4ed8] transition-all duration-300"
+                  style={{
+                    width: `${grp.tickets === 0 ? 0 : Math.min(100, grp.avgScore)}%`,
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-slate-600 tabular-nums">
+                <span>ANS {grp.tickets === 0 ? '--' : `${grp.slaPct.toFixed(1)}%`}</span>
+                <span>
+                  Plant. {grp.tickets === 0 ? '--' : `${grp.templatePct.toFixed(0)}%`}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Findings Breakdown */}
       <section className="bg-white border border-slate-200 rounded-xl p-5">
