@@ -51,13 +51,42 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `TIMEOUT_GEMINI: ${label} excedió ${Math.round(timeoutMs / 1000)}s.`
+            )
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function generateWithModelFallback<T>(
   fn: (
     model: string,
     generationConfig?: { thinking_level?: 'low' | 'medium' | 'high' }
   ) => Promise<T>,
-  preferFast = true
+  preferFast = true,
+  budgetOpts?: { totalBudgetMs?: number; perAttemptMs?: number }
 ): Promise<T> {
+  const totalBudgetMs = budgetOpts?.totalBudgetMs ?? 42_000;
+  const perAttemptMs = budgetOpts?.perAttemptMs ?? 20_000;
+  const deadline = Date.now() + totalBudgetMs;
+
   const attempts: Array<{
     model: string;
     generationConfig?: { thinking_level?: 'low' | 'medium' | 'high' };
@@ -65,36 +94,63 @@ async function generateWithModelFallback<T>(
   }> = preferFast
     ? [
         { model: 'gemini-3.5-flash-lite', delayMs: 0 },
-        { model: 'gemini-3.5-flash-lite', delayMs: 1200 },
-        { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 1800 },
+        { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 500 },
+        { model: 'gemini-3.5-flash-lite', delayMs: 900 },
       ]
     : [
         { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 0 },
-        { model: 'gemini-3.5-flash-lite', delayMs: 1000 },
-        { model: 'gemini-3.5-flash-lite', delayMs: 1500 },
+        { model: 'gemini-3.5-flash-lite', delayMs: 500 },
       ];
 
   let lastError: unknown;
   for (let i = 0; i < attempts.length; i += 1) {
     const attempt = attempts[i];
-    if (attempt.delayMs > 0) {
-      await new Promise((r) => setTimeout(r, attempt.delayMs));
+    const remainingBeforeDelay = deadline - Date.now();
+    if (i > 0 && remainingBeforeDelay < 7_000) {
+      break;
     }
+    if (attempt.delayMs > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(attempt.delayMs, Math.max(0, remainingBeforeDelay - 5_000))));
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 5_000) {
+      lastError = lastError ?? new Error('TIMEOUT_GEMINI: Presupuesto de tiempo agotado.');
+      break;
+    }
+    const attemptTimeoutMs = Math.max(6_000, Math.min(perAttemptMs, remainingMs - 1_000));
+
     try {
-      return await fn(attempt.model, attempt.generationConfig);
+      return await withTimeout(
+        fn(attempt.model, attempt.generationConfig),
+        attemptTimeoutMs,
+        attempt.model
+      );
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
       if (attempt.generationConfig && msg.toLowerCase().includes('thinking')) {
-        try {
-          return await fn(attempt.model, undefined);
-        } catch (retryErr) {
-          lastError = retryErr;
+        const retryBudget = deadline - Date.now();
+        if (retryBudget >= 6_000) {
+          try {
+            return await withTimeout(
+              fn(attempt.model, undefined),
+              Math.max(6_000, Math.min(perAttemptMs, retryBudget - 1_000)),
+              attempt.model
+            );
+          } catch (retryErr) {
+            lastError = retryErr;
+          }
         }
       }
       const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
       const retryable =
+        errMsg.includes('TIMEOUT_GEMINI') ||
+        errMsg.includes('DEADLINE_EXCEEDED') ||
+        errMsg.includes('ETIMEDOUT') ||
+        errMsg.includes('ECONNRESET') ||
+        errMsg.includes('504') ||
         errMsg.includes('503') ||
+        errMsg.includes('502') ||
         errMsg.includes('UNAVAILABLE') ||
         errMsg.includes('429') ||
         errMsg.includes('404') ||
@@ -148,6 +204,18 @@ function safeParseAiJson<T = Record<string, unknown>>(raw: string | undefined): 
 
 function formatGeminiError(error: unknown, fallback: string): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : String(error || fallback);
+  if (
+    raw.includes('TIMEOUT_GEMINI') ||
+    raw.includes('DEADLINE_EXCEEDED') ||
+    raw.includes('ETIMEDOUT') ||
+    raw.includes('504')
+  ) {
+    return {
+      status: 504,
+      message:
+        'El motor de análisis IA tardó demasiado en responder (504). El bloque se reintentará con menos capturas o puedes reintentar en unos segundos.',
+    };
+  }
   if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
     return {
       status: 503,
@@ -311,7 +379,7 @@ Identifica cada caso/ticket por separado en orden de aparición y audítalo seg�
 - Evidencia adjunta ("Sí", "No" o "N/A") y estado del ticket ("Abierto", "En espera" o "Cerrado").
 - Si falta fecha en la captura, usa ${today} e indícalo brevemente en hallazgoDetalle.
 - En "paginaReferencia", indica el nombre de la captura correspondiente.
-- Sé concreto y directo: "hallazgoDetalle", "accionRecomendada" y "resumenEvaluacion" en 1-2 frases; "plantillaGenerada" compacta (6-8 líneas estándar ITSM listas para copiar); "resumenMuestra" ejecutivo en 2 líneas.
+- Sé muy breve y directo para máxima velocidad: "hallazgoDetalle", "accionRecomendada" y "resumenEvaluacion" en 1 frase concisa; "plantillaGenerada" compacta (4-6 líneas estándar ITSM listas para copiar); "resumenMuestra" ejecutivo en 1-2 líneas.
 ${OFFICIAL_ROSTER_GUIDE}
 ${DUAL_FRONT_EXTRACTION_RULE}
 Imágenes incluidas en este bloque:
@@ -590,7 +658,8 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
               schema: MULTI_CASE_JSON_SCHEMA,
             },
           }),
-        true
+        true,
+        { totalBudgetMs: 46_000, perAttemptMs: 26_000 }
       );
 
       const parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(
@@ -688,7 +757,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         return;
       }
 
-      const chunkSize = 4;
+      const chunkSize = 2;
       const chunkTasks: Array<() => Promise<Awaited<ReturnType<typeof evaluateImageChunkWithGemini>>>> = [];
       for (let offset = 0; offset < normalizedImages.length; offset += chunkSize) {
         const chunk = normalizedImages.slice(offset, offset + chunkSize);
@@ -846,7 +915,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
           return;
         }
 
-        const chunkSize = 4;
+        const chunkSize = 2;
         const wordTasks: Array<() => Promise<Awaited<ReturnType<typeof evaluateImageChunkWithGemini>>>> = [];
         for (let offset = 0; offset < images.length; offset += chunkSize) {
           const chunk = images.slice(offset, offset + chunkSize);

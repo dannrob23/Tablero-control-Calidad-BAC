@@ -58,6 +58,7 @@ import {
 } from '../utils/reportGenerators';
 import {
   extractDocxInBrowser,
+  isTransientAiError,
   optimizeImageFileForBatch,
   safeParseJsonResponse,
 } from '../utils/clientDocxParser';
@@ -639,20 +640,50 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
     setShotError(null);
     setShotSuccess(null);
 
+    const postJsonWithRetry = async <T extends { error?: string }>(
+      url: string,
+      payload: unknown,
+      fallbackError: string,
+      retryMessage?: string,
+      maxAttempts = 2
+    ): Promise<T> => {
+      let lastErr: unknown;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await safeParseJsonResponse<T>(resp);
+          if (!resp.ok) {
+            const err = new Error(data.error || fallbackError);
+            if (attempt < maxAttempts && isTransientAiError(err, resp.status)) {
+              lastErr = err;
+              if (retryMessage) setEvalProgressMsg(retryMessage);
+              await new Promise((r) => setTimeout(r, 1200 * attempt));
+              continue;
+            }
+            throw err;
+          }
+          return data;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < maxAttempts && isTransientAiError(err)) {
+            if (retryMessage) setEvalProgressMsg(retryMessage);
+            await new Promise((r) => setTimeout(r, 1200 * attempt));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error(fallbackError);
+    };
+
     try {
       if (uploadKind === 'pdf') {
         setEvalProgressMsg('Analizando páginas del PDF...');
-        const resp = await fetch('/api/audit/evaluate-pdf', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            pdfBase64: uploadedDataUrl,
-            fileName: uploadedFileName,
-            frontHint,
-            auditorNotes,
-          }),
-        });
-        const data = await safeParseJsonResponse<{
+        const data = await postJsonWithRetry<{
           error?: string;
           resumenMuestra?: string;
           cases?: Array<{
@@ -662,10 +693,17 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             plantillaGenerada?: string;
             ticket: AuditTicket;
           }>;
-        }>(resp);
-        if (!resp.ok) {
-          throw new Error(data.error || 'No se pudo auditar el archivo PDF.');
-        }
+        }>(
+          '/api/audit/evaluate-pdf',
+          {
+            pdfBase64: uploadedDataUrl,
+            fileName: uploadedFileName,
+            frontHint,
+            auditorNotes,
+          },
+          'No se pudo auditar el archivo PDF.',
+          'Alta latencia detectada; reintentando lectura del PDF...'
+        );
 
         const rawCases = Array.isArray(data.cases) ? data.cases : [];
         if (rawCases.length === 0) {
@@ -684,29 +722,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       } else if (uploadKind === 'word') {
         setEvalProgressMsg('Analizando documento Word sin distorsión...');
         const isClientTextOnly = uploadedDataUrl === 'TEXT_ONLY_DOCX';
-        const resp = await fetch(
-          isClientTextOnly ? '/api/audit/evaluate-word-text' : '/api/audit/evaluate-word',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(
-              isClientTextOnly
-                ? {
-                    text: wordTextContext,
-                    fileName: uploadedFileName,
-                    frontHint,
-                    auditorNotes,
-                  }
-                : {
-                    fileBase64: uploadedDataUrl,
-                    fileName: uploadedFileName,
-                    frontHint,
-                    auditorNotes,
-                  }
-            ),
-          }
-        );
-        const data = await safeParseJsonResponse<{
+        const data = await postJsonWithRetry<{
           error?: string;
           resumenMuestra?: string;
           cases?: Array<{
@@ -716,10 +732,24 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             plantillaGenerada?: string;
             ticket: AuditTicket;
           }>;
-        }>(resp);
-        if (!resp.ok) {
-          throw new Error(data.error || 'No se pudo auditar el documento Word.');
-        }
+        }>(
+          isClientTextOnly ? '/api/audit/evaluate-word-text' : '/api/audit/evaluate-word',
+          isClientTextOnly
+            ? {
+                text: wordTextContext,
+                fileName: uploadedFileName,
+                frontHint,
+                auditorNotes,
+              }
+            : {
+                fileBase64: uploadedDataUrl,
+                fileName: uploadedFileName,
+                frontHint,
+                auditorNotes,
+              },
+          'No se pudo auditar el documento Word.',
+          'Alta latencia detectada; reintentando análisis del documento Word...'
+        );
 
         const rawCases = Array.isArray(data.cases) ? data.cases : [];
         if (rawCases.length === 0) {
@@ -738,17 +768,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
       } else if (queuedImages.length === 1 && !wordTextContext) {
         setEvalProgressMsg('Analizando pantallazo...');
         const onlyImg = queuedImages[0];
-        const resp = await fetch('/api/audit/evaluate-screenshot', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: onlyImg.dataUrl,
-            mimeType: onlyImg.mimeType,
-            frontHint,
-            auditorNotes,
-          }),
-        });
-        const data = await safeParseJsonResponse<{
+        const data = await postJsonWithRetry<{
           error?: string;
           resumenEvaluacion?: string;
           resumenMuestra?: string;
@@ -761,10 +781,17 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
             plantillaGenerada?: string;
             ticket: AuditTicket;
           }>;
-        }>(resp);
-        if (!resp.ok) {
-          throw new Error(data.error || 'No se pudo evaluar el pantallazo.');
-        }
+        }>(
+          '/api/audit/evaluate-screenshot',
+          {
+            imageBase64: onlyImg.dataUrl,
+            mimeType: onlyImg.mimeType,
+            frontHint,
+            auditorNotes,
+          },
+          'No se pudo evaluar el pantallazo.',
+          'Alta latencia detectada; reintentando evaluación del pantallazo...'
+        );
 
         const rawCases =
           Array.isArray(data.cases) && data.cases.length > 0
@@ -803,8 +830,8 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           'Pantallazo'
         );
       } else {
-        // Batch mode (2, 15, 20, 30+ images or Word .docx images): process in chunks of 4 photos with 3x parallel workers
-        const chunkSize = 4;
+        // Batch mode (2, 15, 20, 30+ images or Word .docx images): chunks of 2 to avoid HTTP 504, auto-splitting to 1 on transient failure
+        const chunkSize = 2;
         const totalImages = queuedImages.length;
         const totalChunks = Math.ceil(totalImages / chunkSize);
         type BatchApiCase = {
@@ -814,17 +841,89 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           plantillaGenerada?: string;
           ticket: AuditTicket;
         };
+        type BatchApiResponse = {
+          error?: string;
+          resumenMuestra?: string;
+          cases?: BatchApiCase[];
+        };
         const chunkResults = new Array<{
           summary: string;
           cases: BatchApiCase[];
         }>(totalChunks);
+
+        const evaluateSliceWithSplitFallback = async (
+          slice: typeof queuedImages,
+          start: number,
+          includeWordContext: boolean,
+          chunkIdx: number
+        ): Promise<{ summary: string; cases: BatchApiCase[] }> => {
+          const payload = {
+            images: slice.map((item) => ({
+              imageBase64: item.dataUrl,
+              mimeType: item.mimeType,
+              fileName: item.fileName,
+            })),
+            frontHint,
+            auditorNotes,
+            startIndex: start,
+            ...(includeWordContext && wordTextContext
+              ? {
+                  extraTextContext: wordTextContext,
+                  sourceLabel: `documento Word "${uploadedFileName}" (imágenes originales sin compresión PDF)`,
+                }
+              : {}),
+          };
+
+          try {
+            const data = await postJsonWithRetry<BatchApiResponse>(
+              '/api/audit/evaluate-images-batch',
+              payload,
+              `Error evaluando el bloque ${chunkIdx + 1} de ${totalChunks}.`,
+              slice.length === 1
+                ? `Reintentando captura ${start + 1} de ${totalImages} por alta latencia...`
+                : undefined,
+              slice.length === 1 ? 2 : 1
+            );
+            return {
+              summary:
+                typeof data.resumenMuestra === 'string'
+                  ? data.resumenMuestra.trim()
+                  : '',
+              cases: Array.isArray(data.cases) ? data.cases : [],
+            };
+          } catch (err) {
+            if (slice.length > 1 && isTransientAiError(err)) {
+              const splitSummaries: string[] = [];
+              const splitCases: BatchApiCase[] = [];
+              for (let i = 0; i < slice.length; i += 1) {
+                setEvalProgressMsg(
+                  `Bloque ${chunkIdx + 1} lento; reintentando captura ${start + i + 1} de ${totalImages} de forma individual...`
+                );
+                await new Promise((r) => setTimeout(r, 800));
+                const singleRes = await evaluateSliceWithSplitFallback(
+                  [slice[i]],
+                  start + i,
+                  includeWordContext && i === 0,
+                  chunkIdx
+                );
+                if (singleRes.summary) splitSummaries.push(singleRes.summary);
+                splitCases.push(...singleRes.cases);
+              }
+              return {
+                summary: splitSummaries[0] || '',
+                cases: splitCases,
+              };
+            }
+            throw err;
+          }
+        };
 
         let completedChunks = 0;
         let nextChunkCursor = 0;
         const concurrency = Math.min(2, totalChunks);
 
         setEvalProgressMsg(
-          `Analizando ${totalImages} capturas en paralelo (${totalChunks} ${totalChunks === 1 ? 'bloque' : 'bloques'})...`
+          `Analizando ${totalImages} capturas en bloques de ${chunkSize} (${totalChunks} ${totalChunks === 1 ? 'bloque' : 'bloques'})...`
         );
 
         await Promise.all(
@@ -838,47 +937,15 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
               const end = Math.min(start + chunkSize, totalImages);
               const slice = queuedImages.slice(start, end);
 
-              const resp = await fetch('/api/audit/evaluate-images-batch', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  images: slice.map((item) => ({
-                    imageBase64: item.dataUrl,
-                    mimeType: item.mimeType,
-                    fileName: item.fileName,
-                  })),
-                  frontHint,
-                  auditorNotes,
-                  startIndex: start,
-                  ...(chunkIdx === 0 && wordTextContext
-                    ? {
-                        extraTextContext: wordTextContext,
-                        sourceLabel: `documento Word "${uploadedFileName}" (imágenes originales sin compresión PDF)`,
-                      }
-                    : {}),
-                }),
-              });
-              const data = await safeParseJsonResponse<{
-                error?: string;
-                resumenMuestra?: string;
-                cases?: BatchApiCase[];
-              }>(resp);
-              if (!resp.ok) {
-                throw new Error(
-                  data.error ||
-                    `Error evaluando el bloque ${chunkIdx + 1} de ${totalChunks}.`
-                );
-              }
-              chunkResults[chunkIdx] = {
-                summary:
-                  typeof data.resumenMuestra === 'string'
-                    ? data.resumenMuestra.trim()
-                    : '',
-                cases: Array.isArray(data.cases) ? data.cases : [],
-              };
+              chunkResults[chunkIdx] = await evaluateSliceWithSplitFallback(
+                slice,
+                start,
+                chunkIdx === 0 && Boolean(wordTextContext),
+                chunkIdx
+              );
               completedChunks += 1;
               setEvalProgressMsg(
-                `Analizando en paralelo (${completedChunks}/${totalChunks} bloques listos · ${totalImages} capturas)...`
+                `Analizando (${completedChunks}/${totalChunks} bloques listos · ${totalImages} capturas)...`
               );
             }
           })

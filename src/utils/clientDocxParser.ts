@@ -62,15 +62,15 @@ export async function optimizeDataUrlForBatch(
   approxBytes: number
 ): Promise<{ dataUrl: string; mimeType: string; sizeKb: number }> {
   const rawSizeKb = Math.max(1, Math.round(approxBytes / 1024));
-  // Fast path for already compact screenshots (<220KB); compress larger images to max 1450px JPEG so 15-30+ photos upload & analyze 5-10x faster
-  if (approxBytes <= 220 * 1024 || typeof Image === 'undefined') {
+  // Fast path for already compact screenshots (<160KB); compress larger images to max 1280px JPEG so 15-30+ photos upload & analyze much faster
+  if (approxBytes <= 160 * 1024 || typeof Image === 'undefined') {
     return { dataUrl, mimeType, sizeKb: rawSizeKb };
   }
 
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1450;
+      const maxDim = 1280;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(img.width * scale));
@@ -83,7 +83,7 @@ export async function optimizeDataUrlForBatch(
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const outUrl = canvas.toDataURL('image/jpeg', 0.84);
+      const outUrl = canvas.toDataURL('image/jpeg', 0.8);
       const outSizeKb = Math.max(1, Math.round((outUrl.length * 0.75) / 1024));
       if (outSizeKb >= rawSizeKb && scale >= 1) {
         resolve({ dataUrl, mimeType, sizeKb: rawSizeKb });
@@ -249,4 +249,22 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
       `Respuesta no válida del servidor (HTTP ${resp.status}): ${trimmed.slice(0, 140)}`
     );
   }
+}
+export function isTransientAiError(err: unknown, status?: number): boolean {
+  if (status === 429 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('504') ||
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('429') ||
+    msg.includes('tardó demasiado') ||
+    msg.includes('alta demanda') ||
+    msg.includes('timeout') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('servidor se reinició')
+  );
 }
