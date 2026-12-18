@@ -3,6 +3,8 @@ import {
   findTeamMemberByName,
   getPersonGroupingKey,
   isPlaceholderPersonName,
+  MESA_DE_AYUDA_STAFF,
+  SOPORTE_EN_SITIO_STAFF,
 } from '../data/teamDirectory';
 
 export type FrontType = 'Mesa de Ayuda' | 'Soporte en Sitio';
@@ -892,6 +894,24 @@ export function buildLeaderboard(
     .sort((a, b) => b.weightedScore - a.weightedScore || b.slaPct - a.slaPct);
 }
 
+export function getMissingRosterForFront(
+  tickets: AuditTicket[],
+  front: FrontType
+): string[] {
+  const roster = front === 'Mesa de Ayuda' ? MESA_DE_AYUDA_STAFF : SOPORTE_EN_SITIO_STAFF;
+  const presentKeys = new Set<string>();
+  for (const t of tickets) {
+    if (t.Frente !== front) continue;
+    const rawName = front === 'Mesa de Ayuda' ? t.Analista_MDA : t.Tecnico_Sitio;
+    if (isPlaceholderPersonName(rawName)) continue;
+    const key = getPersonGroupingKey(rawName);
+    if (key) presentKeys.add(key);
+  }
+  return roster
+    .map((m) => m.name)
+    .filter((name) => !presentKeys.has(getPersonGroupingKey(name)));
+}
+
 function splitCsvLine(line: string, delimiter: string): string[] {
   const result: string[] = [];
   let current = '';
@@ -949,6 +969,7 @@ export function parseCsvBatch(csvText: string): AuditTicket[] {
   };
 
   const rows: AuditTicket[] = [];
+  const baseStamp = Date.now().toString(36).toUpperCase();
   for (let idx = 1; idx < lines.length; idx += 1) {
     const cols = splitCsvLine(lines[idx], delimiter);
     const record: Record<string, string> = {};
@@ -958,70 +979,87 @@ export function parseCsvBatch(csvText: string): AuditTicket[] {
 
     const ticketId = record['Ticket_ID'] || `INC-IMP-${idx}`;
     const fecha = record['Fecha_Auditoria'] || new Date().toISOString().slice(0, 10);
-    const frente = normalizeFront(record['Frente'] || 'Mesa de Ayuda');
+    const rawFront = (record['Frente'] || '').trim();
+    const rawAnalista = (record['Analista_MDA'] || '').trim();
+    const rawTecnico = (record['Tecnico_Sitio'] || '').trim();
     const hRec = record['Hora_Recepcion'] || '08:00';
-    const hEsc = record['Hora_Escalamiento_MDA'] || '';
-    const hSit = record['Hora_Primera_Nota_Sitio'] || '';
+    const hEsc = (record['Hora_Escalamiento_MDA'] || '').trim();
+    const hSit = (record['Hora_Primera_Nota_Sitio'] || '').trim();
 
-    const minEsc =
-      frente === 'Mesa de Ayuda' ? calculateElapsedMinutes(hRec, hEsc || hRec) : null;
-    const cumpleMda =
-      frente === 'Mesa de Ayuda' && minEsc !== null ? minEsc <= SLA_MDA_MAX_MINUTES : null;
+    const hasNamedAnalista = Boolean(rawAnalista) && !isPlaceholderPersonName(rawAnalista);
+    const hasNamedTecnico = Boolean(rawTecnico) && !isPlaceholderPersonName(rawTecnico);
+    const hasDualTimes = Boolean(hEsc) && Boolean(hSit);
+    const explicitMda = rawFront.toLowerCase().includes('mesa') || rawFront.toLowerCase().includes('ayuda');
+    const explicitSitio = rawFront.toLowerCase().includes('sitio');
 
-    const minSit =
-      frente === 'Soporte en Sitio' ? calculateElapsedMinutes(hRec, hSit || hRec) : null;
-    const cumpleSit =
-      frente === 'Soporte en Sitio' && minSit !== null
-        ? minSit < SLA_SITIO_MAX_MINUTES
-        : null;
+    const frontsToEmit: FrontType[] = [];
+    if (hasNamedAnalista && hasNamedTecnico && (hasDualTimes || (!explicitMda && !explicitSitio))) {
+      frontsToEmit.push('Mesa de Ayuda', 'Soporte en Sitio');
+    } else if (explicitSitio) {
+      frontsToEmit.push('Soporte en Sitio');
+    } else if (explicitMda) {
+      frontsToEmit.push('Mesa de Ayuda');
+    } else if (hasNamedTecnico && !hasNamedAnalista) {
+      frontsToEmit.push('Soporte en Sitio');
+    } else {
+      frontsToEmit.push(normalizeFront(rawFront || 'Mesa de Ayuda'));
+    }
 
     const usoPlantilla = normalizeTemplate(record['Uso_Plantilla'] || 'Cumple');
     const ortografia = normalizeSpelling(record['Ortografia_Coherencia'] || 'Cumple');
     const evidencia = normalizeEvidence(record['Evidencia_Adjunta'] || 'Sí');
     const estado = normalizeStatus(record['Estado_Ticket'] || 'Cerrado');
 
-    const puntaje = calculateQualityScore({
-      front: frente,
-      cumpleMda,
-      cumpleSitio: cumpleSit,
-      usoPlantilla,
-      ortografia,
-      evidencia,
-    });
+    frontsToEmit.forEach((frente, fIdx) => {
+      const isMda = frente === 'Mesa de Ayuda';
+      const minEsc = isMda ? calculateElapsedMinutes(hRec, hEsc || hRec) : null;
+      const cumpleMda = isMda && minEsc !== null ? minEsc <= SLA_MDA_MAX_MINUTES : null;
 
-    rows.push({
-      ID_Registro: `AUD-IMP-${Date.now().toString(36).toUpperCase()}-${idx}`,
-      Fecha_Auditoria: fecha,
-      Semana_Periodo: record['Semana_Periodo'] || getIsoWeekPeriod(fecha),
-      Ticket_ID: ticketId,
-      Sitio_Regional: record['Sitio_Regional'] || 'Bogotá - Sede Central',
-      Frente: frente,
-      Analista_MDA:
-        frente === 'Mesa de Ayuda'
-          ? record['Analista_MDA']
-            ? canonicalizePersonName(record['Analista_MDA'])
+      const minSit = !isMda ? calculateElapsedMinutes(hRec, hSit || hRec) : null;
+      const cumpleSit = !isMda && minSit !== null ? minSit < SLA_SITIO_MAX_MINUTES : null;
+
+      const puntaje = calculateQualityScore({
+        front: frente,
+        cumpleMda,
+        cumpleSitio: cumpleSit,
+        usoPlantilla,
+        ortografia,
+        evidencia,
+      });
+
+      const idSuffix = frontsToEmit.length > 1 ? `-${idx}-${fIdx + 1}` : `-${idx}`;
+      rows.push({
+        ID_Registro: `AUD-IMP-${baseStamp}${idSuffix}`,
+        Fecha_Auditoria: fecha,
+        Semana_Periodo: record['Semana_Periodo'] || getIsoWeekPeriod(fecha),
+        Ticket_ID: ticketId,
+        Sitio_Regional: record['Sitio_Regional'] || 'Bogotá - Sede Central',
+        Frente: frente,
+        Analista_MDA: isMda
+          ? rawAnalista
+            ? canonicalizePersonName(rawAnalista)
             : 'Sin Asignar'
           : 'N/A',
-      Hora_Recepcion: hRec,
-      Hora_Escalamiento_MDA: frente === 'Mesa de Ayuda' ? hEsc : '',
-      Minutos_Escalamiento: minEsc,
-      Cumple_MDA_15m: cumpleMda,
-      Tecnico_Sitio:
-        frente === 'Soporte en Sitio'
-          ? record['Tecnico_Sitio']
-            ? canonicalizePersonName(record['Tecnico_Sitio'])
+        Hora_Recepcion: hRec,
+        Hora_Escalamiento_MDA: isMda ? hEsc : '',
+        Minutos_Escalamiento: minEsc,
+        Cumple_MDA_15m: cumpleMda,
+        Tecnico_Sitio: !isMda
+          ? rawTecnico
+            ? canonicalizePersonName(rawTecnico)
             : 'Sin Asignar'
           : 'N/A',
-      Hora_Primera_Nota_Sitio: frente === 'Soporte en Sitio' ? hSit : '',
-      Minutos_Respuesta_Sitio: minSit,
-      Cumple_Sitio_1h: cumpleSit,
-      Uso_Plantilla: usoPlantilla,
-      Ortografia_Coherencia: ortografia,
-      Evidencia_Adjunta: evidencia,
-      Estado_Ticket: estado,
-      Puntaje_Calidad: puntaje,
-      Hallazgo_Detalle: record['Hallazgo_Detalle'] || '',
-      Accion_Recomendada: record['Accion_Recomendada'] || '',
+        Hora_Primera_Nota_Sitio: !isMda ? hSit : '',
+        Minutos_Respuesta_Sitio: minSit,
+        Cumple_Sitio_1h: cumpleSit,
+        Uso_Plantilla: usoPlantilla,
+        Ortografia_Coherencia: ortografia,
+        Evidencia_Adjunta: evidencia,
+        Estado_Ticket: estado,
+        Puntaje_Calidad: puntaje,
+        Hallazgo_Detalle: record['Hallazgo_Detalle'] || '',
+        Accion_Recomendada: record['Accion_Recomendada'] || '',
+      });
     });
   }
 

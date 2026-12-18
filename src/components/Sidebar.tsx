@@ -37,6 +37,7 @@ interface SidebarProps {
   user: { email: string | null; displayName: string | null } | null;
   authReady: boolean;
   missingOfficialCount: number;
+  seedingCloud?: boolean;
   linkedSheet: { spreadsheetId: string; spreadsheetUrl: string; title: string } | null;
   sheetBusy: boolean;
   onSignInGoogle: () => void;
@@ -70,6 +71,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   user,
   authReady,
   missingOfficialCount,
+  seedingCloud = false,
   linkedSheet,
   sheetBusy,
   onSignInGoogle,
@@ -297,11 +299,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {missingOfficialCount > 0 && (
               <button
                 type="button"
+                disabled={seedingCloud}
                 onClick={onSeedCloudDemo}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-700/80 hover:bg-blue-600 text-white font-medium transition-colors"
+                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md bg-blue-700/80 hover:bg-blue-600 text-white font-medium transition-colors disabled:opacity-60"
               >
                 <Database className="w-3.5 h-3.5" />
-                <span>Cargar {missingOfficialCount} Casos de Informes</span>
+                <span>
+                  {seedingCloud
+                    ? 'Sincronizando informes...'
+                    : `Cargar ${missingOfficialCount} Casos de Informes`}
+                </span>
               </button>
             )}
             <button

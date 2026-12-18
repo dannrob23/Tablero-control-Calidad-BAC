@@ -433,4 +433,26 @@ test('consolidated official PDF datasets compute exact dual-front KPIs and multi
   assert.ok(INITIAL_ACTION_PLANS.length >= 10);
 });
 
+import { getMissingRosterForFront } from './itsmAnalytics';
 
+test('parseCsvBatch preserves both Mesa de Ayuda and Soporte en Sitio when a row carries dual-front owners and times, and getMissingRosterForFront lists un-evaluated staff', () => {
+  const dualCsv = [
+    'Fecha_Auditoria,Ticket_ID,Sitio_Regional,Frente,Analista_MDA,Hora_Recepcion,Hora_Escalamiento_MDA,Tecnico_Sitio,Hora_Primera_Nota_Sitio,Uso_Plantilla,Ortografia_Coherencia,Evidencia_Adjunta,Estado_Ticket',
+    '2026-12-10,#39046,Regional,Mesa de Ayuda,Juan Carlos Montoya,15:24,15:36,Diego Alejandro Hernandez,16:56,Cumple,Cumple,Sí,En espera',
+  ].join('\n');
+
+  const parsedDual = parseCsvBatch(dualCsv);
+  assert.equal(parsedDual.length, 2);
+  assert.equal(parsedDual[0].Frente, 'Mesa de Ayuda');
+  assert.equal(parsedDual[0].Analista_MDA, 'Juan Carlos Montoya Hernandez');
+  assert.equal(parsedDual[0].Cumple_MDA_15m, true);
+  assert.equal(parsedDual[1].Frente, 'Soporte en Sitio');
+  assert.equal(parsedDual[1].Tecnico_Sitio, 'Diego Alejandro Hernandez Orozco');
+  assert.equal(parsedDual[1].Cumple_Sitio_1h, false);
+
+  const missingMda = getMissingRosterForFront(parsedDual, 'Mesa de Ayuda');
+  assert.deepEqual(missingMda.sort(), [
+    'Carlos Andres Torres Gordillo',
+    'Heidy Yuliana Castro Lara',
+  ]);
+});

@@ -21,6 +21,14 @@ const OFFICIAL_ROSTER_GUIDE = [
   ...TEAM_DIRECTORY.map((m) => `- ${m.name} -> ${m.front} (${m.role})`),
 ].join('\n');
 
+const DUAL_FRONT_EXTRACTION_RULE = `
+REGLA CRÍTICA DE DOBLE FRENTE (Mesa de Ayuda + Soporte en Sitio):
+- Un mismo ticket, captura o fila de informe frecuentemente muestra DOS gestiones distintas: (1) el triaje/escalamiento inicial por Mesa de Ayuda y (2) la primera nota/atención técnica por Soporte en Sitio.
+- Si aparecen AMBAS gestiones para un mismo Ticket_ID (por ejemplo: nota o escalamiento de un analista de Mesa de Ayuda como Juan Carlos Montoya, Heidy Yuliana Castro, Carlos Andrés Torres o "MDA Colsof", Y además atención o asignación de un técnico en sitio), DEBES emitir DOS objetos separados en la lista para ese mismo ticketId:
+  1) Un registro con frente="Mesa de Ayuda", responsable=Analista de Mesa de Ayuda (si aparece nombre individual usa el nombre oficial; si solo aparece genérico "MDA Colsof" sin nombre personal, usa "MDA Colsof"), horaRecepcion -> horaAtencion (escalamiento, ANS <= 15 min).
+  2) Un registro con frente="Soporte en Sitio", responsable=Técnico de Soporte en Sitio, horaRecepcion (o asignación) -> horaAtencion (primera nota técnica en sitio, ANS < 60 min).
+- No omitas el registro de Mesa de Ayuda por existir también Soporte en Sitio en el mismo caso.`.trim();
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -154,39 +162,6 @@ function formatGeminiError(error: unknown, fallback: string): { status: number; 
   }
   return { status: 500, message: raw || fallback };
 }
-
-const SINGLE_CASE_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    ticketId: { type: 'string' },
-    fechaAuditoria: { type: 'string' },
-    sitioRegional: { type: 'string' },
-    frente: { type: 'string' },
-    responsable: { type: 'string' },
-    horaRecepcion: { type: 'string' },
-    horaAtencion: { type: 'string' },
-    usoPlantilla: { type: 'string' },
-    ortografiaCoherencia: { type: 'string' },
-    evidenciaAdjunta: { type: 'string' },
-    estadoTicket: { type: 'string' },
-    hallazgoDetalle: { type: 'string' },
-    accionRecomendada: { type: 'string' },
-    resumenEvaluacion: { type: 'string' },
-    plantillaGenerada: { type: 'string' },
-  },
-  required: [
-    'ticketId',
-    'frente',
-    'usoPlantilla',
-    'ortografiaCoherencia',
-    'evidenciaAdjunta',
-    'estadoTicket',
-    'hallazgoDetalle',
-    'accionRecomendada',
-    'resumenEvaluacion',
-    'plantillaGenerada',
-  ],
-};
 
 const MULTI_CASE_JSON_SCHEMA = {
   type: 'object',
@@ -338,6 +313,7 @@ Identifica cada caso/ticket por separado en orden de aparición y audítalo seg�
 - En "paginaReferencia", indica el nombre de la captura correspondiente.
 - Sé concreto y directo: "hallazgoDetalle", "accionRecomendada" y "resumenEvaluacion" en 1-2 frases; "plantillaGenerada" compacta (6-8 líneas estándar ITSM listas para copiar); "resumenMuestra" ejecutivo en 2 líneas.
 ${OFFICIAL_ROSTER_GUIDE}
+${DUAL_FRONT_EXTRACTION_RULE}
 Imágenes incluidas en este bloque:
 ${imageManifest}
 ${opts.extraTextContext ? `\nTexto complementario del Word:\n${opts.extraTextContext.slice(0, 6000)}` : ''}
@@ -407,6 +383,7 @@ Analiza el texto extraído del documento Word (${opts.fileName}), identifica cad
 - Fecha por defecto si falta: ${today}.
 - Genera "plantillaGenerada" completa y "resumenMuestra" ejecutivo.
 ${OFFICIAL_ROSTER_GUIDE}
+${DUAL_FRONT_EXTRACTION_RULE}
 ${opts.frontHint ? `Sugerencia general de frente: ${opts.frontHint}` : ''}
 ${opts.auditorNotes ? `Notas del auditor: ${opts.auditorNotes}` : ''}
 
@@ -503,8 +480,9 @@ Extrae todos los datos visibles y evalúa estrictamente la calidad operativa seg
 - Soporte en Sitio: primera nota/respuesta en sitio < 60 minutos desde la hora de recepción.
 - Evalúa si cumple con plantilla estándar ("Cumple", "Parcial" o "No Cumple"), ortografía y coherencia ("Cumple", "Con Observaciones" o "No Cumple") y evidencia adjunta ("Sí", "No" o "N/A").
 - Si un dato de fecha u hora no es visible en la captura, infiere la fecha de hoy (${new Date().toISOString().slice(0, 10)}) o una hora estimada razonable indicando en el hallazgo qué dato faltó en el pantallazo.
-- Además, GENERA en el campo "plantillaGenerada" la plantilla operativa estandarizada completa (en español, lista para copiar y pegar en la herramienta ITSM) adaptada al frente del caso (Mesa de Ayuda o Soporte en Sitio), rellenando los datos observados en el pantallazo y dejando marcados entre corchetes [COMPLETAR] los campos obligatorios que faltaron.
+- Además, GENERA en el campo "plantillaGenerada" la plantilla operativa estandarizada completa (en español, lista para copiar y pegar en la herramienta ITSM) adaptada al frente evaluado, rellenando los datos observados en el pantallazo y dejando marcados entre corchetes [COMPLETAR] los campos obligatorios que faltaron.
 ${OFFICIAL_ROSTER_GUIDE}
+${DUAL_FRONT_EXTRACTION_RULE}
 ${frontHint ? `Sugerencia de frente del auditor: ${frontHint}` : ''}
 ${auditorNotes ? `Notas adicionales del auditor: ${auditorNotes}` : ''}`;
 
@@ -525,21 +503,31 @@ ${auditorNotes ? `Notas adicionales del auditor: ${auditorNotes}` : ''}`;
             response_format: {
               type: 'text',
               mime_type: 'application/json',
-              schema: SINGLE_CASE_JSON_SCHEMA,
+              schema: MULTI_CASE_JSON_SCHEMA,
             },
           }),
         true
       );
 
-      const parsed = safeParseAiJson<Record<string, unknown>>(
-        interaction.output_text
-      ) as Record<string, string>;
-      const ticket = normalizeEvaluatedTicket(parsed, 'screenshot_ai', 'SCR');
+      const parsed = safeParseAiJson<{
+        resumenMuestra?: string;
+        cases?: unknown[];
+      } & Record<string, string>>(interaction.output_text);
+      const rawCases = Array.isArray(parsed.cases) && parsed.cases.length > 0
+        ? parsed.cases
+        : [parsed];
+      const cases = mapNormalizedMultiCases(rawCases, 'SCR', 'Captura', 0);
 
       res.json({
-        ticket,
-        resumenEvaluacion: parsed.resumenEvaluacion || '',
-        plantillaGenerada: ticket.generatedTemplate || parsed.plantillaGenerada || '',
+        ticket: cases[0]?.ticket,
+        resumenEvaluacion:
+          cases[0]?.resumenEvaluacion || parsed.resumenMuestra || '',
+        plantillaGenerada: cases[0]?.plantillaGenerada || '',
+        resumenMuestra:
+          (parsed.resumenMuestra || '').trim() ||
+          cases[0]?.resumenEvaluacion ||
+          '',
+        cases,
       });
     } catch (error) {
       const formatted = formatGeminiError(error, 'Error al evaluar el pantallazo.');
@@ -578,6 +566,7 @@ Analiza TODAS las páginas e imágenes del PDF, identifica cada caso/ticket por 
 - Para CADA caso detectado, genera una "plantillaGenerada" completa y lista para copiar en la herramienta ITSM (adaptada a Mesa de Ayuda o Soporte en Sitio, con los datos del pantallazo y marcando [COMPLETAR] donde falte información obligatoria).
 - Redacta un "resumenMuestra" ejecutivo (3 a 5 líneas) consolidando los hallazgos de toda la muestra para revisión previa antes de presentar en comité.
 ${OFFICIAL_ROSTER_GUIDE}
+${DUAL_FRONT_EXTRACTION_RULE}
 ${frontHint ? `Sugerencia general de frente del auditor: ${frontHint}` : ''}
 ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
 
@@ -959,6 +948,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
 2. Si un caso tiene incumplimientos o hallazgos relevantes, incluye también acciones correctivas recomendadas en "actionPlans".
 3. Genera un "executiveSummary" conciso (3 a 5 líneas) listo para comité semanal.
 ${OFFICIAL_ROSTER_GUIDE}
+${DUAL_FRONT_EXTRACTION_RULE}
 Fecha de referencia por defecto si el informe no indica fecha: ${today}.
 Nombre del archivo/origen: ${fileName || 'Informe_Operativo'}
 

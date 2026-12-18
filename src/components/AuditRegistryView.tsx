@@ -751,38 +751,55 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
         const data = await safeParseJsonResponse<{
           error?: string;
           resumenEvaluacion?: string;
+          resumenMuestra?: string;
           plantillaGenerada?: string;
-          ticket: AuditTicket;
+          ticket?: AuditTicket;
+          cases?: Array<{
+            caseNumber?: number;
+            paginaReferencia?: string;
+            resumenEvaluacion?: string;
+            plantillaGenerada?: string;
+            ticket: AuditTicket;
+          }>;
         }>(resp);
         if (!resp.ok) {
           throw new Error(data.error || 'No se pudo evaluar el pantallazo.');
         }
 
-        const draft = ticketToReviewDraft(
-          {
-            ...data.ticket,
-            Hallazgo_Detalle: sanitizeFrontNomenclature(
-              data.ticket.Hallazgo_Detalle || ''
-            ),
-            Accion_Recomendada: sanitizeFrontNomenclature(
-              data.ticket.Accion_Recomendada || ''
-            ),
-          },
-          {
-            caseNumber: 1,
-            paginaReferencia: onlyImg.fileName || 'Captura única',
-            resumenEvaluacion: sanitizeFrontNomenclature(
-              data.resumenEvaluacion || ''
-            ),
-            plantillaGenerada: sanitizeFrontNomenclature(
-              data.plantillaGenerada || ''
-            ),
-          }
+        const rawCases =
+          Array.isArray(data.cases) && data.cases.length > 0
+            ? data.cases
+            : data.ticket
+              ? [
+                  {
+                    caseNumber: 1,
+                    paginaReferencia: onlyImg.fileName || 'Captura única',
+                    resumenEvaluacion: data.resumenEvaluacion || '',
+                    plantillaGenerada: data.plantillaGenerada || '',
+                    ticket: data.ticket,
+                  },
+                ]
+              : [];
+
+        if (rawCases.length === 0) {
+          throw new Error('No se detectaron datos auditables en el pantallazo.');
+        }
+
+        const drafts = mapApiCasesToDrafts(
+          rawCases.map((c, idx) => ({
+            ...c,
+            paginaReferencia:
+              c.paginaReferencia && c.paginaReferencia !== 'Captura 1'
+                ? c.paginaReferencia
+                : onlyImg.fileName || `Captura ${idx + 1}`,
+          })),
+          onlyImg.fileName || 'Captura'
         );
         await finalizeSampleEvaluation(
-          [draft],
-          data.resumenEvaluacion ||
-            `Evaluación visual de ${draft.ticketId} lista para revisión.`,
+          drafts,
+          data.resumenMuestra ||
+            data.resumenEvaluacion ||
+            `Evaluación visual de ${drafts.map((d) => d.ticketId).join(', ')} lista para revisión.`,
           'Pantallazo'
         );
       } else {

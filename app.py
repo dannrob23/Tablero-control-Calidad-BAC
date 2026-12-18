@@ -162,6 +162,14 @@ GUIA_NOMINA_IA = (
     "Soporte en Sitio: " + ", ".join(PERSONAL_SOPORTE_SITIO) + "."
 )
 
+REGLA_DOBLE_FRENTE_IA = (
+    "REGLA CRÍTICA DE DOBLE FRENTE: Si un mismo ticket, captura o fila de informe muestra TANTO "
+    "el escalamiento/triaje de Mesa de Ayuda (analista MDA o 'MDA Colsof') COMO la primera nota/atención de Soporte en Sitio, "
+    "emite DOS registros separados en la lista para ese mismo ticketId: uno con frente='Mesa de Ayuda' "
+    "(responsable=Analista MDA y horaRecepcion -> horaAtencion de escalamiento, ANS <= 15 min) y otro con "
+    "frente='Soporte en Sitio' (responsable=Técnico Sitio y horaRecepcion/asignación -> horaAtencion primera nota, ANS < 60 min)."
+)
+
 
 _ALIASES_PERSONA = {
     "jhon": "johan",
@@ -980,9 +988,10 @@ Sé concreto: 'hallazgoDetalle', 'accionRecomendada' y 'resumenEvaluacion' en 1-
 Frente sugerido: {frente_sugerido or 'Detección automática'}.
 Notas auditor: {notas_auditor or 'Ninguna'}.
 Nómina oficial: {GUIA_NOMINA_IA}
-Responde SOLO en JSON con las claves: ticketId, fechaAuditoria (YYYY-MM-DD), sitioRegional, frente, responsable,
-horaRecepcion (HH:MM), horaAtencion (HH:MM), usoPlantilla, ortografiaCoherencia, evidenciaAdjunta, estadoTicket,
-hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada."""
+{REGLA_DOBLE_FRENTE_IA}
+Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de 1 o 2 objetos con ticketId, fechaAuditoria (YYYY-MM-DD),
+sitioRegional, frente, responsable, horaRecepcion (HH:MM), horaAtencion (HH:MM), usoPlantilla, ortografiaCoherencia,
+evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada)."""
     resp = None
     last_err: Optional[Exception] = None
     for intento, modelo in enumerate(("gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen")):
@@ -1018,6 +1027,7 @@ Analiza todas las páginas, separa cada caso/ticket y audita cada uno independie
 - Frente sugerido: {frente_sugerido or 'Detección automática'}.
 - Notas auditor: {notas_auditor or 'Ninguna'}.
 - Nómina oficial: {GUIA_NOMINA_IA}
+- {REGLA_DOBLE_FRENTE_IA}
 Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia,
 ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
 ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada)."""
@@ -1186,6 +1196,7 @@ Capturas en este bloque:
 Frente sugerido: {frente_sugerido or 'Detección automática'}.
 Notas auditor: {notas_auditor or 'Ninguna'}.
 Nómina oficial: {GUIA_NOMINA_IA}
+{REGLA_DOBLE_FRENTE_IA}
 Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia,
 ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
 ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada)."""
@@ -1318,6 +1329,7 @@ Analiza el texto extraído del documento Word ({nombre_archivo}), separa cada ca
 - Frente sugerido: {frente_sugerido or 'Detección automática'}.
 - Notas auditor: {notas_auditor or 'Ninguna'}.
 - Nómina oficial: {GUIA_NOMINA_IA}
+- {REGLA_DOBLE_FRENTE_IA}
 Responde SOLO en JSON con: resumenMuestra (string) y cases (lista de objetos con caseNumber, paginaReferencia,
 ticketId, fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla,
 ortografiaCoherencia, evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, resumenEvaluacion, plantillaGenerada).
@@ -1411,6 +1423,7 @@ def extraer_informe_gemini(texto_informe: str, nombre_archivo: str) -> Dict[str,
 (evaluando tiempos Mesa de Ayuda <= 15 min / Soporte en Sitio < 60 min, plantilla, ortografía, evidencia, estado) y planes de acción.
 Fecha por defecto si falta: {date.today().isoformat()}.
 Nómina oficial: {GUIA_NOMINA_IA}
+{REGLA_DOBLE_FRENTE_IA}
 Responde SOLO en JSON con las claves: executiveSummary (string), tickets (lista de objetos con ticketId,
 fechaAuditoria, sitioRegional, frente, responsable, horaRecepcion, horaAtencion, usoPlantilla, ortografiaCoherencia,
 evidenciaAdjunta, estadoTicket, hallazgoDetalle, accionRecomendada, plantillaGenerada) y actionPlans (lista con frente,
@@ -1993,11 +2006,13 @@ def vista_registro_auditoria(df_aud: pd.DataFrame, df_plan: pd.DataFrame) -> Non
                                 frente_hint_val,
                                 shot_notas,
                             )
-                            ev["caseNumber"] = 1
-                            ev["paginaReferencia"] = archivos_img[0].name
+                            casos_ev = ev.get("cases") if isinstance(ev.get("cases"), list) and ev.get("cases") else [ev]
+                            for idx_c, item_c in enumerate(casos_ev, start=1):
+                                item_c["caseNumber"] = idx_c
+                                item_c["paginaReferencia"] = archivos_img[0].name
                             ev_res_multi = {
-                                "resumenMuestra": ev.get("resumenEvaluacion", ""),
-                                "cases": [ev],
+                                "resumenMuestra": ev.get("resumenMuestra") or casos_ev[0].get("resumenEvaluacion", ""),
+                                "cases": casos_ev,
                             }
                             nombre_fuente = archivos_img[0].name
                         else:

@@ -175,6 +175,8 @@ export default function App() {
   const [cloudReports, setCloudReports] = useState<IngestedReport[]>([]);
   const [cloudLoadedUid, setCloudLoadedUid] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
+  const [seedingCloud, setSeedingCloud] = useState(false);
+  const [dismissSyncBanner, setDismissSyncBanner] = useState(false);
   const migratedUidsRef = useRef<Set<string>>(new Set());
 
   const [linkedSheet, setLinkedSheet] = useState<LinkedGoogleSheet | null>(() => {
@@ -378,6 +380,25 @@ export default function App() {
         !existingIds.has(`${t.ID_Registro}_${uidSuffix}`)
     ).length;
   }, [user, cloudTickets]);
+
+  const cloudNamedMdaCount = useMemo(
+    () =>
+      cloudTickets.filter(
+        (t) =>
+          t.Frente === 'Mesa de Ayuda' &&
+          Boolean(t.Analista_MDA) &&
+          !isPlaceholderPersonName(t.Analista_MDA)
+      ).length,
+    [cloudTickets]
+  );
+
+  const hasActiveFilters =
+    filters.week !== 'Todas' ||
+    filters.regional !== 'Todos' ||
+    filters.front !== 'Todos' ||
+    filters.person !== 'Todos' ||
+    filters.dateStart !== dateBounds.minDate ||
+    filters.dateEnd !== dateBounds.maxDate;
 
   const filteredTickets = useMemo(
     () => filterTickets(tickets, filters),
@@ -612,8 +633,9 @@ export default function App() {
   };
 
   const handleSeedCloudDemo = async () => {
-    if (!user) return;
+    if (!user || seedingCloud) return;
     setCloudError(null);
+    setSeedingCloud(true);
     const uidSuffix = user.uid.slice(0, 6);
     const existingTicketIds = new Set(cloudTickets.map((t) => t.ID_Registro));
     const existingPlanIds = new Set(cloudPlans.map((p) => p.ID_Accion));
@@ -639,6 +661,7 @@ export default function App() {
 
     if (officialTickets.length === 0 && officialPlans.length === 0) {
       setSheetNotice('La base de informes oficiales ya se encuentra sincronizada en tu cuenta.');
+      setSeedingCloud(false);
       return;
     }
 
@@ -651,12 +674,15 @@ export default function App() {
       }
       const nextTickets = mergeTicketsById(officialTickets, tickets);
       const nextPlans = mergePlansById(officialPlans, actionPlans);
+      setDismissSyncBanner(false);
       setSheetNotice(
-        `Se cargaron ${officialTickets.length} registro(s) de informes oficiales y ${officialPlans.length} plan(es) de acción en Firestore.`
+        `Se cargaron ${officialTickets.length} registro(s) de informes oficiales (Mesa de Ayuda y Soporte en Sitio) y ${officialPlans.length} plan(es) de acción en Firestore.`
       );
       void syncLinkedSheetSilently(nextTickets, nextPlans);
     } catch (err) {
       setCloudError(formatReadableCloudError(err));
+    } finally {
+      setSeedingCloud(false);
     }
   };
 
@@ -786,6 +812,7 @@ export default function App() {
         }
         authReady={authReady}
         missingOfficialCount={missingOfficialCount}
+        seedingCloud={seedingCloud}
         linkedSheet={linkedSheet}
         sheetBusy={sheetBusy}
         onSignInGoogle={handleSignInGoogle}
@@ -892,6 +919,51 @@ export default function App() {
             </div>
           )}
 
+          {user &&
+            cloudLoadedUid === user.uid &&
+            missingOfficialCount > 0 &&
+            !dismissSyncBanner && (
+              <div
+                role="region"
+                aria-label="Sincronización de informes oficiales"
+                className="text-xs rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 border bg-indigo-50/90 border-indigo-200 text-[#1e3a8a] print:hidden"
+              >
+                <div className="space-y-0.5 min-w-0 flex-1">
+                  <div className="font-semibold">
+                    {cloudNamedMdaCount === 0
+                      ? 'Faltan evaluaciones de Mesa de Ayuda y de los informes oficiales en tu nube'
+                      : `Hay ${missingOfficialCount} evaluaciones de los informes oficiales pendientes por sincronizar`}
+                  </div>
+                  <p className="text-slate-700 leading-snug">
+                    {cloudNamedMdaCount === 0
+                      ? `Tu cuenta en la nube tiene actualmente casos sin analistas nominales de Mesa de Ayuda. Incorpora los ${missingOfficialCount} registros consolidados de los informes oficiales (incluye Juan Carlos Montoya, Heidy Yuliana Castro, Carlos Andres Torres y Soporte en Sitio).`
+                      : `Incorpora los ${missingOfficialCount} registros faltantes de los informes semanales en Firestore${linkedSheet ? ` y '${linkedSheet.title}'` : ''}.`}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={seedingCloud}
+                    onClick={() => void handleSeedCloudDemo()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1d4ed8] hover:bg-[#1e3a8a] text-white text-xs font-medium disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${seedingCloud ? 'animate-spin' : ''}`} />
+                    {seedingCloud
+                      ? 'Sincronizando...'
+                      : `Cargar ${missingOfficialCount} Casos Oficiales`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDismissSyncBanner(true)}
+                    aria-label="Ocultar aviso de carga oficial"
+                    className="p-1.5 text-slate-500 hover:text-slate-800 rounded"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           {activeTab === 'dashboard' && (
             <ExecutiveDashboard
               tickets={filteredTickets}
@@ -899,7 +971,16 @@ export default function App() {
               onNavigateToRegistry={() => setActiveTab('registry')}
             />
           )}
-          {activeTab === 'rankings' && <RankingsView tickets={filteredTickets} />}
+          {activeTab === 'rankings' && (
+            <RankingsView
+              tickets={filteredTickets}
+              hasActiveFilters={hasActiveFilters}
+              missingOfficialCount={missingOfficialCount}
+              seedingCloud={seedingCloud}
+              onSeedCloudDemo={() => void handleSeedCloudDemo()}
+              onResetFilters={handleResetFilters}
+            />
+          )}
           {activeTab === 'registry' && (
             <AuditRegistryView
               tickets={tickets}
