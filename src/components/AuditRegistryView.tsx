@@ -830,8 +830,8 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           'Pantallazo'
         );
       } else {
-        // Batch mode (2, 15, 20, 30+ images or Word .docx images): chunks of 2 to avoid HTTP 504, auto-splitting to 1 on transient failure
-        const chunkSize = 2;
+        // Batch mode (2, 15, 20, 30+ images or Word .docx images): 1 capture per HTTP request with 3x parallel workers (each takes ~5-9s on flash-lite vs >45s when bundled)
+        const chunkSize = 1;
         const totalImages = queuedImages.length;
         const totalChunks = Math.ceil(totalImages / chunkSize);
         type BatchApiCase = {
@@ -851,7 +851,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
           cases: BatchApiCase[];
         }>(totalChunks);
 
-        const evaluateSliceWithSplitFallback = async (
+        const evaluateSingleSlice = async (
           slice: typeof queuedImages,
           start: number,
           includeWordContext: boolean,
@@ -874,56 +874,28 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
               : {}),
           };
 
-          try {
-            const data = await postJsonWithRetry<BatchApiResponse>(
-              '/api/audit/evaluate-images-batch',
-              payload,
-              `Error evaluando el bloque ${chunkIdx + 1} de ${totalChunks}.`,
-              slice.length === 1
-                ? `Reintentando captura ${start + 1} de ${totalImages} por alta latencia...`
-                : undefined,
-              slice.length === 1 ? 2 : 1
-            );
-            return {
-              summary:
-                typeof data.resumenMuestra === 'string'
-                  ? data.resumenMuestra.trim()
-                  : '',
-              cases: Array.isArray(data.cases) ? data.cases : [],
-            };
-          } catch (err) {
-            if (slice.length > 1 && isTransientAiError(err)) {
-              const splitSummaries: string[] = [];
-              const splitCases: BatchApiCase[] = [];
-              for (let i = 0; i < slice.length; i += 1) {
-                setEvalProgressMsg(
-                  `Bloque ${chunkIdx + 1} lento; reintentando captura ${start + i + 1} de ${totalImages} de forma individual...`
-                );
-                await new Promise((r) => setTimeout(r, 800));
-                const singleRes = await evaluateSliceWithSplitFallback(
-                  [slice[i]],
-                  start + i,
-                  includeWordContext && i === 0,
-                  chunkIdx
-                );
-                if (singleRes.summary) splitSummaries.push(singleRes.summary);
-                splitCases.push(...singleRes.cases);
-              }
-              return {
-                summary: splitSummaries[0] || '',
-                cases: splitCases,
-              };
-            }
-            throw err;
-          }
+          const data = await postJsonWithRetry<BatchApiResponse>(
+            '/api/audit/evaluate-images-batch',
+            payload,
+            `Error evaluando la captura ${chunkIdx + 1} de ${totalChunks}.`,
+            `Reintentando captura ${start + 1} de ${totalImages} por alta latencia...`,
+            2
+          );
+          return {
+            summary:
+              typeof data.resumenMuestra === 'string'
+                ? data.resumenMuestra.trim()
+                : '',
+            cases: Array.isArray(data.cases) ? data.cases : [],
+          };
         };
 
         let completedChunks = 0;
         let nextChunkCursor = 0;
-        const concurrency = Math.min(2, totalChunks);
+        const concurrency = Math.min(3, totalChunks);
 
         setEvalProgressMsg(
-          `Analizando ${totalImages} capturas en bloques de ${chunkSize} (${totalChunks} ${totalChunks === 1 ? 'bloque' : 'bloques'})...`
+          `Analizando ${totalImages} capturas (${concurrency} en paralelo)...`
         );
 
         await Promise.all(
@@ -937,7 +909,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
               const end = Math.min(start + chunkSize, totalImages);
               const slice = queuedImages.slice(start, end);
 
-              chunkResults[chunkIdx] = await evaluateSliceWithSplitFallback(
+              chunkResults[chunkIdx] = await evaluateSingleSlice(
                 slice,
                 start,
                 chunkIdx === 0 && Boolean(wordTextContext),
@@ -945,7 +917,7 @@ export const AuditRegistryView: React.FC<AuditRegistryViewProps> = ({
               );
               completedChunks += 1;
               setEvalProgressMsg(
-                `Analizando (${completedChunks}/${totalChunks} bloques listos · ${totalImages} capturas)...`
+                `Analizando capturas (${completedChunks}/${totalImages} listas)...`
               );
             }
           })

@@ -80,27 +80,24 @@ async function generateWithModelFallback<T>(
     model: string,
     generationConfig?: { thinking_level?: 'low' | 'medium' | 'high' }
   ) => Promise<T>,
-  preferFast = true,
+  _preferFast = true,
   budgetOpts?: { totalBudgetMs?: number; perAttemptMs?: number }
 ): Promise<T> {
-  const totalBudgetMs = budgetOpts?.totalBudgetMs ?? 42_000;
-  const perAttemptMs = budgetOpts?.perAttemptMs ?? 20_000;
+  const totalBudgetMs = budgetOpts?.totalBudgetMs ?? 48_000;
+  const perAttemptMs = budgetOpts?.perAttemptMs ?? 28_000;
   const deadline = Date.now() + totalBudgetMs;
 
+  // Benchmark in this runtime: gemini-3.5-flash-lite completes screenshot extraction in ~1.7-6s,
+  // whereas gemini-4-hydrogen can take >160s and hit gateway timeouts on interactive uploads.
   const attempts: Array<{
     model: string;
     generationConfig?: { thinking_level?: 'low' | 'medium' | 'high' };
     delayMs: number;
-  }> = preferFast
-    ? [
-        { model: 'gemini-3.5-flash-lite', delayMs: 0 },
-        { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 500 },
-        { model: 'gemini-3.5-flash-lite', delayMs: 900 },
-      ]
-    : [
-        { model: 'gemini-4-hydrogen', generationConfig: { thinking_level: 'low' }, delayMs: 0 },
-        { model: 'gemini-3.5-flash-lite', delayMs: 500 },
-      ];
+  }> = [
+    { model: 'gemini-3.5-flash-lite', delayMs: 0 },
+    { model: 'gemini-3.5-flash-lite', delayMs: 800 },
+    { model: 'gemini-3.5-flash-lite', delayMs: 1600 },
+  ];
 
   let lastError: unknown;
   for (let i = 0; i < attempts.length; i += 1) {
@@ -110,7 +107,9 @@ async function generateWithModelFallback<T>(
       break;
     }
     if (attempt.delayMs > 0) {
-      await new Promise((r) => setTimeout(r, Math.min(attempt.delayMs, Math.max(0, remainingBeforeDelay - 5_000))));
+      await new Promise((r) =>
+        setTimeout(r, Math.min(attempt.delayMs, Math.max(0, remainingBeforeDelay - 5_000)))
+      );
     }
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) {
@@ -127,27 +126,13 @@ async function generateWithModelFallback<T>(
       );
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (attempt.generationConfig && msg.toLowerCase().includes('thinking')) {
-        const retryBudget = deadline - Date.now();
-        if (retryBudget >= 6_000) {
-          try {
-            return await withTimeout(
-              fn(attempt.model, undefined),
-              Math.max(6_000, Math.min(perAttemptMs, retryBudget - 1_000)),
-              attempt.model
-            );
-          } catch (retryErr) {
-            lastError = retryErr;
-          }
-        }
-      }
       const errMsg = lastError instanceof Error ? lastError.message : String(lastError);
       const retryable =
         errMsg.includes('TIMEOUT_GEMINI') ||
         errMsg.includes('DEADLINE_EXCEEDED') ||
         errMsg.includes('ETIMEDOUT') ||
         errMsg.includes('ECONNRESET') ||
+        errMsg.includes('fetch failed') ||
         errMsg.includes('504') ||
         errMsg.includes('503') ||
         errMsg.includes('502') ||
@@ -158,6 +143,9 @@ async function generateWithModelFallback<T>(
       if (!retryable || i === attempts.length - 1) {
         throw lastError;
       }
+      console.warn(
+        `Gemini attempt ${i + 1}/${attempts.length} (${attempt.model}) failed, retrying: ${errMsg.slice(0, 140)}`
+      );
     }
   }
   throw lastError;
@@ -216,7 +204,12 @@ function formatGeminiError(error: unknown, fallback: string): { status: number; 
         'El motor de análisis IA tardó demasiado en responder (504). El bloque se reintentará con menos capturas o puedes reintentar en unos segundos.',
     };
   }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE')) {
+  if (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
+    raw.includes('fetch failed') ||
+    raw.includes('ECONNRESET')
+  ) {
     return {
       status: 503,
       message: 'El motor de análisis IA está experimentando alta demanda temporal (503). Reintenta en unos segundos.',
@@ -659,7 +652,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
             },
           }),
         true,
-        { totalBudgetMs: 46_000, perAttemptMs: 26_000 }
+        { totalBudgetMs: 48_000, perAttemptMs: 32_000 }
       );
 
       const parsed = safeParseAiJson<{ resumenMuestra?: string; cases?: unknown[] }>(
@@ -757,7 +750,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
         return;
       }
 
-      const chunkSize = 2;
+      const chunkSize = 1;
       const chunkTasks: Array<() => Promise<Awaited<ReturnType<typeof evaluateImageChunkWithGemini>>>> = [];
       for (let offset = 0; offset < normalizedImages.length; offset += chunkSize) {
         const chunk = normalizedImages.slice(offset, offset + chunkSize);
@@ -775,13 +768,13 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
             sourceLabel:
               typeof sourceLabel === 'string' && sourceLabel.trim()
                 ? sourceLabel.trim()
-                : `lote de pantallazos (${chunk.length} capturas)`,
+                : `captura "${chunk[0].name}"`,
             startIndex: Number(startIndex) + localOffset,
           })
         );
       }
 
-      const chunkResults = await runWithConcurrency(chunkTasks, 2);
+      const chunkResults = await runWithConcurrency(chunkTasks, 3);
       const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
       const summaries: string[] = [];
 
@@ -915,7 +908,7 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
           return;
         }
 
-        const chunkSize = 2;
+        const chunkSize = 1;
         const wordTasks: Array<() => Promise<Awaited<ReturnType<typeof evaluateImageChunkWithGemini>>>> = [];
         for (let offset = 0; offset < images.length; offset += chunkSize) {
           const chunk = images.slice(offset, offset + chunkSize);
@@ -928,13 +921,13 @@ ${auditorNotes ? `Instrucciones o foco del auditor: ${auditorNotes}` : ''}`;
               frontHint: typeof frontHint === 'string' ? frontHint : '',
               auditorNotes: typeof auditorNotes === 'string' ? auditorNotes : '',
               extraTextContext: isFirst ? text : undefined,
-              sourceLabel: `documento Word "${safeName}" (imágenes originales sin compresión PDF, bloque ${blockNum})`,
+              sourceLabel: `documento Word "${safeName}" (imágenes originales sin compresión PDF, captura ${blockNum})`,
               startIndex: localOffset,
             })
           );
         }
 
-        const chunkResults = await runWithConcurrency(wordTasks, 2);
+        const chunkResults = await runWithConcurrency(wordTasks, 3);
         const allCases: ReturnType<typeof mapNormalizedMultiCases> = [];
         const summaries: string[] = [];
         for (const chunkRes of chunkResults) {
